@@ -181,12 +181,16 @@ def decode_range(m: dynamics_pb2.Range) -> dict[str, Any]:
     """dynamics.vehicle.range — remaining range and cold-weather impact.
 
     Fields:
-        distanceToEmpty: int (km)
+        distanceToEmpty: int (km; left out when the message reads 0, i.e. unsent)
         rangeThreshold: str
         coldRangeNotification: str
     """
-    return {
-        "distanceToEmpty": m.distance_to_empty,
+    result: dict[str, Any] = {}
+    # distance_to_empty has no presence, and some messages (seen on an R2 waking up,
+    # software 2026.41.0) leave it out, which reads as 0 km; skip it like the trip target.
+    if m.distance_to_empty:
+        result["distanceToEmpty"] = m.distance_to_empty
+    return result | {
         "rangeThreshold": _enum(
             _RANGE_THRESHOLD_MAP, _present(m, "threshold"), what="range threshold"
         ),

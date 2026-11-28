@@ -36,6 +36,17 @@ def test_battery_state() -> None:
     }
 
 
+def test_battery_state_without_soc() -> None:
+    """charge_state sent without soc (an R2 waking up) leaves the level out, not 0 %."""
+    state = energy.BatteryState
+    result = decode(
+        "energy.high_voltage.battery_state",
+        state(charge_state=state.ChargeState(pack_energy=86.79)),
+    )
+    assert "batteryLevel" not in result
+    assert result["batteryCapacity"] == 86.79
+
+
 def test_battery_characteristics() -> None:
     """Pack hardware and capacity."""
     result = decode(
