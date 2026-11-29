@@ -92,7 +92,7 @@ def decode_battery_state(m: energy_pb2.BatteryState) -> dict[str, Any]:
     """energy.high_voltage.battery_state — charge, capacity and pack temperatures.
 
     Fields:
-        batteryLevel: float (percent; left out when the message reads 0, i.e. unsent)
+        batteryLevel: float (percent; left out when 0, i.e. not sent)
         batteryCapacity: float (kWh)
         batteryTempMin, batteryTempMid, batteryTempMax: float (°C; mid is
             the cell average)
@@ -105,9 +105,7 @@ def decode_battery_state(m: energy_pb2.BatteryState) -> dict[str, Any]:
     result: dict[str, Any] = {}
     if m.HasField("charge_state"):
         charge_state = m.charge_state
-        # soc has no presence, and some messages (seen on an R2 waking up, software
-        # 2026.41.0) send charge_state without it, which reads as 0 %. A vehicle that's
-        # online is never truly at 0 %, so leave the level out rather than report it.
+        # soc has no presence, so 0 means it wasn't sent.
         if charge_state.soc:
             result["batteryLevel"] = round(charge_state.soc, 2)
         result["batteryCapacity"] = round(charge_state.pack_energy, 2)
