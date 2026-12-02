@@ -100,6 +100,16 @@ def test_range() -> None:
     }
 
 
+def test_range_without_distance() -> None:
+    """A range message without distance_to_empty (it reads 0) leaves it out."""
+    result = decode(
+        "dynamics.vehicle.range",
+        dynamics.Range(threshold=dynamics.RANGE_THRESHOLD_NORMAL),
+    )
+    assert "distanceToEmpty" not in result
+    assert result["rangeThreshold"] == "normal"
+
+
 def test_tires() -> None:
     """Valid tires report pressure and status; invalid ones report only validity."""
     tire = dynamics.TiresState.Tire

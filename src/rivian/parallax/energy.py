@@ -92,7 +92,7 @@ def decode_battery_state(m: energy_pb2.BatteryState) -> dict[str, Any]:
     """energy.high_voltage.battery_state — charge, capacity and pack temperatures.
 
     Fields:
-        batteryLevel: float (percent)
+        batteryLevel: float (percent; left out when 0, i.e. not sent)
         batteryCapacity: float (kWh)
         batteryTempMin, batteryTempMid, batteryTempMax: float (°C; mid is
             the cell average)
@@ -105,7 +105,9 @@ def decode_battery_state(m: energy_pb2.BatteryState) -> dict[str, Any]:
     result: dict[str, Any] = {}
     if m.HasField("charge_state"):
         charge_state = m.charge_state
-        result["batteryLevel"] = round(charge_state.soc, 2)
+        # soc has no presence, so 0 means it wasn't sent.
+        if charge_state.soc:
+            result["batteryLevel"] = round(charge_state.soc, 2)
         result["batteryCapacity"] = round(charge_state.pack_energy, 2)
     if m.HasField("temperatures"):
         temps = m.temperatures
