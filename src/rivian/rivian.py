@@ -56,7 +56,6 @@ _LOGGER = logging.getLogger(__name__)
 
 GRAPHQL_BASEPATH = "https://rivian.com/api/gql"
 GRAPHQL_GATEWAY = GRAPHQL_BASEPATH + "/gateway/graphql"
-GRAPHQL_CHARGING = GRAPHQL_BASEPATH + "/chrg/user/graphql"
 GRAPHQL_WEBSOCKET = "wss://api.rivian.com/gql-consumer-subscriptions/graphql"
 
 APOLLO_CLIENT_NAME = "com.rivian.ios.consumer-apollo-ios"
@@ -393,7 +392,7 @@ class Rivian:
 
     async def get_registered_wallboxes(self) -> ClientResponse:
         """Get registered wallboxes."""
-        url = GRAPHQL_CHARGING
+        url = GRAPHQL_GATEWAY
 
         headers = BASE_HEADERS | {
             "Csrf-Token": self._csrf_token,

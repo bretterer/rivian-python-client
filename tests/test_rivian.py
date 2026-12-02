@@ -173,7 +173,7 @@ async def test_get_user_information(aresponses: ResponsesMockServer) -> None:
 async def test_get_registered_wallboxes(aresponses: ResponsesMockServer) -> None:
     """Test GraphQL Response for a getRegisteredWallboxes request"""
     aresponses.add(
-        "rivian.com", "/api/gql/chrg/user/graphql", "POST", response=WALLBOXES_RESPONSE
+        "rivian.com", "/api/gql/gateway/graphql", "POST", response=WALLBOXES_RESPONSE
     )
     async with aiohttp.ClientSession():
         rivian = Rivian(
