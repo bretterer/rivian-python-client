@@ -122,7 +122,7 @@ def _pair(**kwargs: Any) -> bool:
 
 
 def test_vehicle_service_uuid() -> None:
-    """A Gen 2 vehicle advertises its vas vehicle ID as a UUID."""
+    """A Gen 2 R1 or an R2 advertises its vas vehicle ID as a UUID."""
     assert (
         ble.vehicle_service_uuid(VAS_VEHICLE_ID)
         == "01234567-89ab-cdef-0123-456789abcdef"
@@ -211,7 +211,7 @@ def test_pair_no_services(vehicle, caplog: pytest.LogCaptureFixture) -> None:
 
 
 def test_find_phone_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Gen 1 vehicles are found by name, Gen 2 vehicles by their service UUID."""
+    """Gen 1 R1s are found by name, Gen 2 R1s and R2s by their service UUID."""
     find = AsyncMock(return_value="device")
     monkeypatch.setattr(
         ble, "BleakScanner", types.SimpleNamespace(find_device_by_filter=find)

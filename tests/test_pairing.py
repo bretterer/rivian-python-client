@@ -1,4 +1,4 @@
-"""Test the Gen 2 phone key handshake messages."""
+"""Test the Gen 2 R1 and R2 phone key handshake messages."""
 
 from __future__ import annotations
 

@@ -25,7 +25,7 @@ except ImportError:
     raise
 
 
-# Gen 1 vehicles advertise this name while in Set Up. Gen 2 vehicles advertise no
+# Gen 1 R1s advertise this name while in Set Up. Gen 2 R1s and R2s advertise no
 # name, only their vehicle service UUID (`vehicle_service_uuid`).
 DEVICE_LOCAL_NAME = "Rivian Phone Key"
 
@@ -33,14 +33,15 @@ ACTIVE_ENTRY_CHARACTERISTIC_UUID = "5249565F-4D4F-424B-4559-5F5752495445"
 PHONE_ID_VEHICLE_ID_UUID = "AA49565A-4D4F-424B-4559-5F5752495445"
 PHONE_NONCE_VEHICLE_NONCE_UUID = "E020A15D-E730-4B2C-908B-51DAF9D41E19"
 
-# Gen 2 phone key service, usable while the vehicle is in Set Up or once bonded
+# Phone key service of Gen 2 R1s and R2s, usable while the vehicle is in Set Up
+# or once bonded
 GEN2_PHONE_KEY_SERVICE_UUID = "72cddca3-ab00-4e94-bae5-868f93f8c6c0"
 GEN2_WRITE_UUID = "0823da14-040b-4914-bf7c-450afa2850da"  # phone to vehicle
 GEN2_NOTIFY_UUID = "29919a3c-a697-4a6f-bd3b-d14860cc9bce"  # vehicle to phone
 # Needs an encrypted link: subscribing to it is what makes the phone bond
 GEN2_ENCRYPTED_NOTIFY_UUID = "5eaa65c0-57ee-4cf4-a3d5-a4aae20cbb0b"
 
-# Sent in the Gen 2 handshake in place of a phone's device model
+# Sent in the Gen 2 R1 and R2 handshake in place of a phone's device model
 DEFAULT_DEVICE_MODEL = "rivian-python-client"
 
 CONNECT_TIMEOUT = 10.0
@@ -49,7 +50,7 @@ GEN2_REPLY_TIMEOUT = 8.0
 
 
 def vehicle_service_uuid(vas_vehicle_id: str) -> str:
-    """Return the service UUID a Gen 2 vehicle advertises: its `vas_vehicle_id`."""
+    """Return the service UUID a Gen 2 R1 or an R2 advertises: its vas vehicle ID."""
     return str(UUID(vas_vehicle_id))
 
 
@@ -93,8 +94,9 @@ async def pair_phone(
 
     The phone must first be enrolled via `rivian.enroll_phone`, and the vehicle
     must be in Set Up for it. This finishes the process to enable cloud and local
-    vehicle control. Gen 1 and Gen 2 vehicles are told apart by their services.
-    `device_model` is sent to Gen 2 vehicles in place of a phone's model.
+    vehicle control. Gen 1 R1s are told apart from Gen 2 R1s and R2s by their
+    services. `device_model` is sent to Gen 2 R1s and R2s in place of a phone's
+    model.
     """
     _LOGGER.debug("Connecting to %s", device)
     try:
@@ -116,8 +118,8 @@ async def pair_phone(
                 )
             _LOGGER.debug(
                 "%s has no phone key service. It's only there while the vehicle is "
-                "in Set Up. On Linux, BlueZ shows no services at all for Gen 2 "
-                "vehicles, so pair through an ESPHome Bluetooth proxy instead",
+                "in Set Up. On Linux, BlueZ shows no services at all for Gen 2 R1s "
+                "and R2s, so pair through an ESPHome Bluetooth proxy instead",
                 device,
             )
     except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
@@ -138,7 +140,7 @@ async def _pair_gen1(
     vehicle_key: str,
     private_key: str,
 ) -> bool:
-    """Pair with a Gen 1 vehicle."""
+    """Pair with a Gen 1 R1."""
     vehicle_id_handler = await create_notification_handler(
         client, PHONE_ID_VEHICLE_ID_UUID
     )
@@ -189,7 +191,7 @@ async def _pair_gen2(
     private_key: str,
     device_model: str,
 ) -> bool:
-    """Pair with a Gen 2 vehicle (see `rivian.pairing`)."""
+    """Pair with a Gen 2 R1 or an R2 (see `rivian.pairing`)."""
     secret = get_secret_key(private_key, vehicle_key)
     phone_id_bytes = UUID(phone_id).bytes
     vehicle_id_bytes = UUID(vas_vehicle_id).bytes
@@ -247,7 +249,7 @@ async def _pair_gen2(
 async def find_phone_key(vas_vehicle_id: str | None = None) -> BLEDevice | None:
     """Find a vehicle in Set Up for a phone key.
 
-    Gen 1 vehicles are found by name. Gen 2 vehicles advertise no name, only
+    Gen 1 R1s are found by name. Gen 2 R1s and R2s advertise no name, only
     their vehicle service UUID, so they're found only when `vas_vehicle_id` is given.
     """
     service_uuid = vas_vehicle_id and vehicle_service_uuid(vas_vehicle_id)

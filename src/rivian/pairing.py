@@ -1,7 +1,7 @@
-"""Messages of the Gen 2 phone key Bluetooth handshake (no I/O).
+"""Messages of the Gen 2 R1 and R2 phone key Bluetooth handshake (no I/O).
 
-Gen 2 R1s and R2s pair a phone key differently from Gen 1. Once the vehicle is in
-Set Up for the key, the phone:
+Gen 2 R1s and R2s pair a phone key differently from Gen 1 R1s. Once the vehicle
+is in Set Up for the key, the phone:
 
 1. writes a signed hello (`build_phone_auth`) with its phone ID and a nonce
 2. checks the vehicle's signed reply (`verify_vehicle_auth`), which carries the
