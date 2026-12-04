@@ -693,6 +693,7 @@ PLAN_TRIP_RESPONSE = {
                     "waypoints": [
                         {
                             "waypointType": "OTHER",
+                            "requestWaypointsIndex": None,
                             "latitude": 34.420815,
                             "longitude": -119.698169,
                             "charger": None,
@@ -704,6 +705,7 @@ PLAN_TRIP_RESPONSE = {
                         },
                         {
                             "waypointType": "DC_CHARGE_STATION",
+                            "requestWaypointsIndex": None,
                             "latitude": 35.135562896728516,
                             "longitude": -120.62577056884766,
                             "charger": {
@@ -721,6 +723,7 @@ PLAN_TRIP_RESPONSE = {
                         },
                         {
                             "waypointType": "OTHER",
+                            "requestWaypointsIndex": None,
                             "latitude": 37.7749,
                             "longitude": -122.4194,
                             "charger": None,
@@ -733,6 +736,7 @@ PLAN_TRIP_RESPONSE = {
                     ],
                     "summary": {
                         "destinationReachable": True,
+                        "socBelowLimitAtDestination": False,
                         "totalChargeDurationSeconds": 2418,
                         "totalDriveDurationSeconds": 19375,
                         "totalDriveDistanceMeters": 525565,
