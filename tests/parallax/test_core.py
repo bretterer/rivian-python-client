@@ -22,23 +22,30 @@ from rivian.parallax.proto import charging_pb2 as charging
 
 from .helpers import epoch
 
-PROTO_DIR = Path(__file__).parents[2] / "src" / "rivian" / "parallax" / "proto"
+SRC_DIR = Path(__file__).parents[2] / "src"
+PROTO_DIR = SRC_DIR / "rivian" / "parallax" / "proto"
 
 
-def test_generated_code_is_current(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "proto_dir",
+    [PROTO_DIR, SRC_DIR / "rivian" / "proto"],
+    ids=["parallax", "rivian"],
+)
+def test_generated_code_is_current(tmp_path: Path, proto_dir: Path) -> None:
     """The committed *_pb2 modules match what the pinned grpcio-tools protoc generates.
 
     Regenerate from the repository root with:
         uv run python -m grpc_tools.protoc --proto_path=src --python_out=src \\
-            --pyi_out=src src/rivian/parallax/proto/*.proto
+            --pyi_out=src src/rivian/parallax/proto/*.proto src/rivian/proto/*.proto
     Compiling relative to `src` registers each file as
-    `rivian/parallax/proto/<name>.proto`, so it can't collide with another
-    library's same-named .proto in protobuf's process-wide descriptor pool.
+    `rivian/parallax/proto/<name>.proto` (or `rivian/proto/<name>.proto`), so
+    it can't collide with another library's same-named .proto in protobuf's
+    process-wide descriptor pool.
     The pinned protoc emits gencode Home Assistant's protobuf runtime can
     import; a newer protoc may not.
     """
-    src = PROTO_DIR.parents[2]
-    protos = sorted(PROTO_DIR.glob("*.proto"))
+    src = SRC_DIR
+    protos = sorted(proto_dir.glob("*.proto"))
     subprocess.run(
         [
             sys.executable,
@@ -51,9 +58,9 @@ def test_generated_code_is_current(tmp_path: Path) -> None:
         ],
         check=True,
     )
-    generated_dir = tmp_path / PROTO_DIR.relative_to(src)
+    generated_dir = tmp_path / proto_dir.relative_to(src)
     for generated in sorted(generated_dir.iterdir()):
-        committed = PROTO_DIR / generated.name
+        committed = proto_dir / generated.name
         assert committed.exists(), f"{generated.name} is missing; regenerate it"
         assert committed.read_text() == generated.read_text(), (
             f"{generated.name} is stale; regenerate it"
