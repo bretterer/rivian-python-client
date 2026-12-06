@@ -34,7 +34,7 @@ from rivian.exceptions import (
 )
 from rivian.parallax import UNLOCK_RVM, encode_unlock
 from rivian.parallax.proto import command_pb2, operation_pb2
-from rivian.rivian import _CHARGING_NETWORK_IDS
+from rivian.rivian import CHARGING_NETWORK_IDS
 from rivian.utils import generate_key_pair
 
 from .responses import (
@@ -480,7 +480,7 @@ async def test_trips(aresponses: ResponsesMockServer) -> None:
         assert waypoints[-1]["minArrivalSoC"] == 30
         assert "minArrivalSoC" not in waypoints[0]
         assert [n["networkId"] for n in attrs["preferences"]["networks"]] == list(
-            _CHARGING_NETWORK_IDS
+            CHARGING_NETWORK_IDS
         )
         assert not await rivian.send_trip_to_vehicle("vehicle_id", (40.1, -92.5), stops)
         for bad in ({"stops": []}, {"min_arrival_soc": 101}):
@@ -514,7 +514,7 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
 
         origin = (34.421, -119.698)
         stops = [(34.428, -119.875), (37.775, -122.419)]
-        plans = PLAN_TRIP_RESPONSE["data"]["planTrip2"]["plans"]
+        plan = PLAN_TRIP_RESPONSE["data"]["planTrip2"]
         base = {
             "vehicle": "vehicle_id",
             "waypoints": [
@@ -525,14 +525,18 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
             "targetArrivalSocPercent": 20,
         }
 
-        assert await rivian.plan_trip("vehicle_id", origin, stops, 30, 60) == plans
+        assert await rivian.plan_trip("vehicle_id", origin, stops, 30, 60) == plan
         assert requests[0]["variables"] == base | {
             "targetArrivalSocPercent": 30,
             "startingSoc": 60,
         }
 
-        # an input that isn't given is left out, for the planner's own default
-        assert await rivian.plan_trip("vehicle_id", origin, stops) == []
+        # an input that isn't given is left out, for the planner's own default;
+        # the status says why there is no plan
+        assert await rivian.plan_trip("vehicle_id", origin, stops) == {
+            "plans": [],
+            "status": "NO_ROUTE_FOUND",
+        }
         assert requests[1]["variables"] == base
 
         # every other input is sent when it's given
@@ -548,7 +552,7 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
             avoid_highways=True,
             departure_time=datetime(2026, 12, 9, 17, tzinfo=UTC),
         )
-        assert planned == plans
+        assert planned == plan
         assert requests[2]["variables"] == base | {
             "startingRangeMeters": 150000,
             "driveMode": "DISTANCE",

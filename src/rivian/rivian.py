@@ -84,8 +84,8 @@ QUERY_TEMPLATE_MAP = TEMPLATE_MAP | {"gnssLocation": QUERY_LOCATION_TEMPLATE}
 
 # Charging network ids the Rivian app sends with a trip. The vehicle plans its own
 # charging stops, and these were a soft preference with no visible effect, so all
-# are always sent.
-_CHARGING_NETWORK_IDS = (
+# are always sent. `plan_trip` takes them to plan the same trip.
+CHARGING_NETWORK_IDS = (
     "10001",  # Rivian Adventure
     "10002",  # Rivian Waypoints
     "10025",  # ChargePoint
@@ -780,7 +780,7 @@ class Rivian:
         avoid_ferries: bool | None = None,
         avoid_highways: bool | None = None,
         departure_time: datetime | None = None,
-    ) -> list[dict[str, Any]]:
+    ) -> dict[str, Any]:
         """Plan a trip with Rivian's trip planner, without sending it to a vehicle.
 
         `origin` and `stops` are (latitude, longitude), in order. The planner adds
@@ -807,16 +807,16 @@ class Rivian:
           and departure times of the waypoints, not the drive time.
 
         To plan the trip `send_trip_to_vehicle` sends, as the app does, give
-        `has_adapter` True, an `avoid_` flag as False and each of its networks
-        at 1.
+        `has_adapter` True, an `avoid_` flag as False and each network in
+        `CHARGING_NETWORK_IDS` at 1.
 
-        Returns the plans, so far one, or none when there is no route. A plan's
-        `summary` has the drive, charging and total time in seconds, the distance in
-        meters and the charge on arrival. Its `waypoints` are the origin, the stops
-        and the added charging stops, each of those with its `charger`. The planner
-        can return a plan that reaches a stop with less charge than it aims for, so
-        check the `arrivalSOCPercent` of the waypoints. Drive times don't account
-        for traffic.
+        Returns the planner's answer: its `status` and its `plans`, so far one, or
+        none when there is no route. The status is "OK", "NO_ROUTE_FOUND" or, for a
+        plan that reaches a stop with less charge than the planner aims for,
+        "FAILED_TO_ARRIVE_ABOVE_TARGET". A plan's `summary` has the drive, charging
+        and total time in seconds, the distance in meters and the charge on arrival.
+        Its `waypoints` are the origin, the stops and the added charging stops, each
+        of those with its `charger`. Drive times don't account for traffic.
         """
         if not stops:
             raise RivianBadRequestError("A trip needs at least one stop")
@@ -874,8 +874,8 @@ class Rivian:
         response = await self.__graphql_query(headers, url, graphql_json)
         if response.status == 200:
             data = await response.json()
-            return (data.get("data", {}).get("planTrip2") or {}).get("plans") or []
-        return []
+            return data.get("data", {}).get("planTrip2") or {}
+        return {}
 
     async def send_trip_to_vehicle(
         self,
@@ -923,7 +923,7 @@ class Rivian:
                         "avoidAdapterRequired": False,
                         "networks": [
                             {"networkId": network_id}
-                            for network_id in _CHARGING_NETWORK_IDS
+                            for network_id in CHARGING_NETWORK_IDS
                         ],
                     },
                     "requiresWakeup": True,
