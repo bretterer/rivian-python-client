@@ -322,6 +322,10 @@ async def _until_dropped(
         finally:
             if not task.done():
                 await _cancel(task)
+            elif not task.cancelled():
+                # read its error, so asyncio doesn't log it as never retrieved
+                # when being cancelled skips reading it below
+                task.exception()
     # read the handshake's error, so asyncio doesn't log it as never retrieved
     error = None if task.cancelled() else task.exception()
     if link_dropped and bonded.is_set():
@@ -348,13 +352,12 @@ async def _cancel(task: asyncio.Future[Any]) -> None:
     current = asyncio.current_task()
     cancelling = current.cancelling() if current else 0
     task.cancel()
-    try:
+    with contextlib.suppress(asyncio.CancelledError, Exception):
         await task
-    except asyncio.CancelledError:
-        if current and current.cancelling() > cancelling:
-            raise
-    except Exception:  # pylint: disable=broad-except # noqa: BLE001, S110
-        pass
+    # however the task ended, even with a cleanup error, being cancelled while
+    # waiting for it is passed on
+    if current and current.cancelling() > cancelling:
+        raise asyncio.CancelledError
 
 
 async def _pair_gen1(

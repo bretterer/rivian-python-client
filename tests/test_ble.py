@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import gc
 import logging
 import sys
 import types
@@ -90,6 +92,7 @@ class FakeVehicle:
     ) -> None:
         self.answer = answer
         self.writes: list[tuple[str, bytes]] = []
+        self.responses: list[bool] = []
         self.subscribed: list[str] = []
         self.events: list[str] = []
         self.callbacks: dict[str, Callable[[Any, bytearray], None]] = {}
@@ -110,6 +113,7 @@ class FakeVehicle:
 
     async def write_gatt_char(self, uuid: str, data: bytes, response=False) -> None:
         self.writes.append((uuid, data))
+        self.responses.append(response)
         self.events.append(f"write {uuid}")
         if len(self.writes) == 1 and (reply := self.answer(data)) is not None:
             self.callbacks[ble.GEN2_NOTIFY_UUID](None, bytearray(reply))
@@ -184,6 +188,13 @@ def test_pair_gen2(
         f"write {ble.GEN2_WRITE_UUID}",  # client info
         *events,
     ]
+
+
+def test_pair_gen2_writes_with_response(vehicle) -> None:
+    """The hello and client info are written with response."""
+    fake = vehicle({ble.GEN2_PHONE_KEY_SERVICE_UUID})
+    assert _pair()
+    assert fake.responses == [True, True]
 
 
 def test_pair_gen2_default_model(vehicle) -> None:
@@ -399,7 +410,9 @@ def gen1_connections(
             fake.raw_disconnected_callback = disconnected_callback
             return fake
 
-        monkeypatch.setattr(ble, "establish_connection", connect)
+        # a mock, to count connections: a retry past the given vehicles
+        # would otherwise just fail like the attempt before it
+        monkeypatch.setattr(ble, "establish_connection", AsyncMock(side_effect=connect))
         return list(fakes)
 
     return connections
@@ -442,6 +455,7 @@ def test_pair_wrong_vehicle_not_retried(
         assert not _pair()
     assert "incorrect vehicle id" in caplog.text
     fake.pair.assert_not_awaited()
+    ble.establish_connection.assert_awaited_once()
 
 
 def test_pair_failure_without_drop_not_retried(gen1_connections) -> None:
@@ -454,6 +468,7 @@ def test_pair_failure_without_drop_not_retried(gen1_connections) -> None:
     fake.start_notify = notify
     assert not _pair()
     fake.disconnect.assert_awaited_once()
+    ble.establish_connection.assert_awaited_once()
 
 
 def test_pair_retries_failed_bond(
@@ -842,3 +857,65 @@ def test_cancel_ignores_earlier_cancel_count() -> None:
         assert waiter.cancelled()
 
     asyncio.run(run())
+
+
+def test_cancel_passes_on_cancel_despite_cleanup_error() -> None:
+    """Being cancelled while waiting is passed on, even if the task's cleanup fails."""
+
+    async def run() -> None:
+        unwound = asyncio.Event()
+
+        async def fails_to_stop() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                while not unwound.is_set():
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await unwound.wait()
+                raise RuntimeError("cleanup failed") from None
+
+        stubborn = asyncio.ensure_future(fails_to_stop())
+        await asyncio.sleep(0)
+        waiting = asyncio.ensure_future(ble._cancel(stubborn))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        await asyncio.sleep(0)
+        unwound.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert isinstance(stubborn.exception(), RuntimeError)
+
+    asyncio.run(run())
+
+
+def test_until_dropped_cancelled_reads_handshake_error() -> None:
+    """A handshake error is read even when being cancelled skips the usual read."""
+    errors: list[dict[str, Any]] = []
+
+    async def run() -> None:
+        asyncio.get_running_loop().set_exception_handler(
+            lambda _, context: errors.append(context)
+        )
+        gate = asyncio.Event()
+
+        async def handshake() -> bool:
+            await gate.wait()
+            raise RuntimeError("handshake failed")
+
+        client = MagicMock(is_connected=True)
+        events = [asyncio.Event() for _ in range(3)]
+        running = asyncio.ensure_future(
+            ble._until_dropped(handshake(), client, *events)
+        )
+        await asyncio.sleep(0)
+        # the handshake fails as pairing is cancelled
+        gate.set()
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        del running
+        gc.collect()
+        await asyncio.sleep(0)
+
+    asyncio.run(run())
+    assert not errors
