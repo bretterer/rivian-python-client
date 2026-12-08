@@ -107,6 +107,10 @@ class FakeVehicle:
 def vehicle(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeVehicle]:
     """Connect to a fake vehicle with the given services."""
 
+    # don't wait after bonding or before reconnecting
+    monkeypatch.setattr(ble, "POST_BOND_HOLD", 0)
+    monkeypatch.setattr(ble, "RECONNECT_DELAY", 0)
+
     def connect(services: set[str], **kwargs: Any) -> FakeVehicle:
         fake = FakeVehicle(services, **kwargs)
         monkeypatch.setattr(ble, "establish_connection", AsyncMock(return_value=fake))
@@ -179,6 +183,8 @@ def test_pair_gen2_wrong_key(vehicle, caplog: pytest.LogCaptureFixture) -> None:
     assert len(fake.writes) == 1
     assert "isn't enrolled for this vehicle" in caplog.text
     fake.pair.assert_not_awaited()
+    # a refusal isn't retried
+    assert ble.establish_connection.await_count == 1
 
 
 def test_pair_gen2_no_reply(
@@ -264,3 +270,202 @@ def test_find_phone_key(monkeypatch: pytest.MonkeyPatch) -> None:
     asyncio.run(ble.find_phone_key())
     match = find.call_args.args[0]
     assert [match(None, adv) for adv in (gen1, gen2, other)] == [True, False, False]
+
+
+@pytest.mark.parametrize(
+    ("system", "events"),
+    [
+        ("Linux", ["pair", f"notify {ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID}"]),
+        ("Darwin", [f"notify {ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID}"]),
+    ],
+)
+def test_pair_gen1_subscribes_after_bonding(
+    vehicle, monkeypatch: pytest.MonkeyPatch, system: str, events: list[str]
+) -> None:
+    """Like the Rivian app, a Gen 1 R1 is subscribed to once bonded."""
+    monkeypatch.setattr(ble.platform, "system", lambda: system)
+    fake = vehicle(set())
+    replies = {
+        ble.PHONE_ID_VEHICLE_ID_UUID: bytes.fromhex(VAS_VEHICLE_ID),
+        ble.PHONE_NONCE_VEHICLE_NONCE_UUID: b"n" * 48,
+    }
+
+    async def write(uuid: str, data: bytes, response: bool = False) -> None:
+        fake.callbacks[uuid](None, bytearray(replies[uuid]))
+
+    fake.write_gatt_char = write
+
+    assert asyncio.run(
+        ble._pair_gen1(fake, PHONE_ID, VAS_VEHICLE_ID, VEHICLE_KEY, PRIVATE_KEY)
+    )
+    assert fake.events == [
+        f"notify {ble.PHONE_ID_VEHICLE_ID_UUID}",
+        f"notify {ble.PHONE_NONCE_VEHICLE_NONCE_UUID}",
+        *events,
+    ]
+
+
+def test_pair_gen1_subscribe_failure_still_pairs(
+    vehicle, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bond counts even if the vehicle refuses the subscription."""
+    monkeypatch.setattr(ble.platform, "system", lambda: "Linux")
+    fake = vehicle(set())
+    replies = {
+        ble.PHONE_ID_VEHICLE_ID_UUID: bytes.fromhex(VAS_VEHICLE_ID),
+        ble.PHONE_NONCE_VEHICLE_NONCE_UUID: b"n" * 48,
+    }
+    start_notify = fake.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID:
+            raise RuntimeError("refused")
+        await start_notify(uuid, callback)
+
+    async def write(uuid: str, data: bytes, response: bool = False) -> None:
+        fake.callbacks[uuid](None, bytearray(replies[uuid]))
+
+    fake.start_notify = notify
+    fake.write_gatt_char = write
+
+    assert asyncio.run(
+        ble._pair_gen1(fake, PHONE_ID, VAS_VEHICLE_ID, VEHICLE_KEY, PRIVATE_KEY)
+    )
+    fake.pair.assert_awaited_once()
+
+
+class Gen1Vehicle(FakeVehicle):
+    """A Gen 1 R1 that may drop the connection when sent the phone ID."""
+
+    def __init__(self, *, drop: bool, vehicle_id: str = VAS_VEHICLE_ID) -> None:
+        super().__init__({ble.PHONE_ID_VEHICLE_ID_UUID})
+        self.drop = drop
+        self.vehicle_id = vehicle_id
+        self.disconnected_callback: Callable[[Any], None] | None = None
+
+    async def write_gatt_char(self, uuid: str, data: bytes, response=False) -> None:
+        self.writes.append((uuid, data))
+        if self.drop:
+            # like through a proxy: the write hangs after the connection drops
+            assert self.disconnected_callback
+            self.disconnected_callback(self)
+            await asyncio.Event().wait()
+        reply = {
+            ble.PHONE_ID_VEHICLE_ID_UUID: bytes.fromhex(
+                self.vehicle_id.replace("-", "")
+            ),
+            ble.PHONE_NONCE_VEHICLE_NONCE_UUID: b"n" * 48,
+        }[uuid]
+        self.callbacks[uuid](None, bytearray(reply))
+
+
+@pytest.fixture
+def gen1_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[..., list[Gen1Vehicle]]:
+    """Connect to a Gen 1 R1 once per given vehicle, in order."""
+    monkeypatch.setattr(ble, "POST_BOND_HOLD", 0)
+    monkeypatch.setattr(ble, "RECONNECT_DELAY", 0)
+    monkeypatch.setattr(ble.platform, "system", lambda: "Linux")
+
+    def connections(*fakes: Gen1Vehicle) -> list[Gen1Vehicle]:
+        remaining = list(fakes)
+
+        async def connect(*args: Any, disconnected_callback, **kwargs: Any):
+            fake = remaining.pop(0)
+            fake.disconnected_callback = disconnected_callback
+            return fake
+
+        monkeypatch.setattr(ble, "establish_connection", connect)
+        return list(fakes)
+
+    return connections
+
+
+def test_pair_reconnects_after_drop(gen1_connections) -> None:
+    """Like the Rivian app, a connection dropped mid-handshake is reconnected."""
+    first, second = gen1_connections(Gen1Vehicle(drop=True), Gen1Vehicle(drop=False))
+    assert _pair()
+    assert len(first.writes) == 1
+    first.disconnect.assert_awaited_once()
+    second.pair.assert_awaited_once()
+
+
+def test_pair_gives_up_after_drops(
+    gen1_connections, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Pairing fails once every attempt was dropped."""
+    fakes = gen1_connections(
+        *(Gen1Vehicle(drop=True) for _ in range(ble.PAIR_ATTEMPTS))
+    )
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    assert all(len(fake.writes) == 1 for fake in fakes)
+    assert caplog.text.count("reconnecting") == ble.PAIR_ATTEMPTS - 1
+    assert "Couldn't connect" in caplog.text
+
+
+def test_pair_wrong_vehicle_not_retried(
+    gen1_connections, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A vehicle that isn't the one for this key isn't tried again."""
+    (fake,) = gen1_connections(
+        Gen1Vehicle(drop=False, vehicle_id="00000000-0000-0000-0000-000000000000")
+    )
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    assert "incorrect vehicle id" in caplog.text
+    fake.pair.assert_not_awaited()
+
+
+def test_pair_failure_without_drop_not_retried(gen1_connections) -> None:
+    """Failing while still connected, other than bonding, isn't retried."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+
+    async def notify(uuid: str, callback) -> None:
+        raise RuntimeError("refused")
+
+    fake.start_notify = notify
+    assert not _pair()
+    fake.disconnect.assert_awaited_once()
+
+
+def test_pair_retries_failed_bond(
+    gen1_connections, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed bond is tried again on a new connection."""
+    first, second = gen1_connections(Gen1Vehicle(drop=False), Gen1Vehicle(drop=False))
+    first.pair = AsyncMock(side_effect=RuntimeError("error: 102"))
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert _pair()
+    assert "couldn't bond (error: 102), reconnecting" in caplog.text
+    second.pair.assert_awaited_once()
+
+
+def test_pair_bounds_disconnect_after_drop(
+    gen1_connections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing a dropped connection that stalls doesn't hold up the retry."""
+    monkeypatch.setattr(ble, "DROPPED_DISCONNECT_TIMEOUT", 0.01)
+    first, _ = gen1_connections(Gen1Vehicle(drop=True), Gen1Vehicle(drop=False))
+
+    async def stall() -> None:
+        await asyncio.Event().wait()
+
+    first.disconnect = AsyncMock(side_effect=stall)
+    assert _pair()
+
+
+def test_pair_drop_after_bonding_still_pairs(
+    gen1_connections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A drop once bonded, while staying connected, doesn't undo pairing."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+
+    async def hold() -> None:
+        assert fake.disconnected_callback
+        fake.disconnected_callback(fake)
+
+    monkeypatch.setattr(ble, "_hold_after_bond", hold)
+    assert _pair()
+    fake.pair.assert_awaited_once()
