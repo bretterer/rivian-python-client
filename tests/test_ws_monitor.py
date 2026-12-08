@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -894,3 +895,131 @@ async def test_subscriptions_pass_errors_to_on_error(
     await wait_for(lambda: errors)
 
     assert errors[0]["type"] == "error"
+
+
+@pytest.mark.parametrize("when", ["receiving", "resubscribing"])
+async def test_connection_lost_closes_the_socket_quietly(
+    monitor: WebSocketMonitor, caplog: pytest.LogCaptureFixture, when: str
+) -> None:
+    """A reset writing to a closing connection closes it, so the monitor reconnects.
+
+    aiohttp answers pings while receiving, and resubscribing after a quiet minute
+    sends too; either can fail once the connection is closing.
+    """
+    caplog.set_level(logging.DEBUG, logger=ws_monitor.__name__)
+    reset = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    websocket = MagicMock(closed=False)
+
+    async def close() -> bool:
+        websocket.closed = True
+        return True
+
+    websocket.close = AsyncMock(side_effect=close)
+    if when == "receiving":
+        websocket.receive = AsyncMock(side_effect=reset)
+    else:
+        add_subscription(monitor)
+        websocket.receive = AsyncMock(side_effect=TimeoutError)
+        websocket.send_json = AsyncMock(side_effect=reset)
+    monitor._ws = websocket
+    monitor._connection_ack.set()
+
+    task = asyncio.ensure_future(monitor._receiver())
+    await asyncio.wait_for(task, 1)
+
+    assert task.exception() is None
+    assert "web socket connection lost" in caplog.text
+    websocket.close.assert_awaited_once()
+    assert not monitor.connected
+    assert not monitor.connection_ack.is_set()
+    assert monitor._closed.is_set()
+
+
+async def test_connection_lost_while_resubscribing_after_reconnect(
+    server: FakeServer, monitor: WebSocketMonitor
+) -> None:
+    """A reset while resubscribing after a reconnect closes it and reconnects again.
+
+    The monitor resubscribes itself after reconnecting, outside the receiver, and
+    used to stop for good when that failed.
+    """
+    server.close_code = 4403
+    server.ack_before_close = True
+    server.close_reasons = ["Forbidden"]
+    add_subscription(monitor)
+    resubscribe = monitor._resubscribe_all
+    calls = 0
+    failing: Any = None
+    # a connection another caller opened while the resubscribe waited
+    opened_meanwhile = MagicMock(closed=True, close=AsyncMock())
+
+    async def failing_once() -> None:
+        nonlocal calls, failing
+        calls += 1
+        if calls == 1:
+            failing = monitor._ws
+            monitor._ws = opened_meanwhile
+            raise aiohttp.ClientConnectionResetError(
+                "Cannot write to closing transport"
+            )
+        await resubscribe()
+
+    with patch.object(monitor, "_resubscribe_all", failing_once):
+        await monitor.new_connection(start_monitor=True)
+        await wait_for(
+            lambda: server.connections == 3 and monitor.connection_ack.is_set()
+        )
+
+    assert calls == 2
+    assert monitor.connected
+    assert monitor.monitor and not monitor.monitor.done()
+    # the connection that failed was closed, not the one opened meanwhile
+    assert failing.closed
+    opened_meanwhile.close.assert_not_awaited()
+
+
+async def test_failed_resubscribes_back_off_before_reconnecting(
+    server: FakeServer, monitor: WebSocketMonitor, backoff: BackoffSleeps
+) -> None:
+    """A connection lost each time it resubscribes reconnects with a growing delay."""
+    add_subscription(monitor)
+    resubscribe = monitor._resubscribe_all
+    calls = 0
+
+    async def failing_three_times() -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise aiohttp.ClientConnectionResetError(
+                "Cannot write to closing transport"
+            )
+        await resubscribe()
+
+    with patch.object(monitor, "_resubscribe_all", failing_three_times):
+        await monitor.new_connection(start_monitor=True)
+        await wait_for(monitor.connection_ack.is_set)
+        assert monitor._ws
+        await monitor._ws.close()
+        await wait_for(
+            lambda: calls == 4 and server.connections == 5 and monitor.connected
+        )
+
+    # 1, 2 and 4 seconds, each with up to a second of jitter
+    assert len(backoff.delays) == 3
+    for delay, base in zip(backoff.delays, (1, 2, 4), strict=True):
+        assert base <= delay <= base + 1
+    assert monitor.monitor and not monitor.monitor.done()
+
+
+async def test_unsubscribe_on_a_closing_connection_still_closes(
+    monitor: WebSocketMonitor, rivian: Rivian
+) -> None:
+    """A reset sending `complete` doesn't stop the last unsubscribe closing."""
+    unsubscribe = await rivian.subscribe_for_vehicle_updates("id", lambda _: None)
+    assert unsubscribe and monitor._ws
+    reset = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+    with patch.object(monitor._ws, "send_json", AsyncMock(side_effect=reset)):
+        await unsubscribe()
+
+    assert not monitor.connected
+    assert monitor.monitor and monitor.monitor.done()
