@@ -249,7 +249,7 @@ async def _pair_once(
                 bonded=bonded,
             )
         else:
-            if dropped.is_set():
+            if not client.is_connected:
                 # services may be missing because the connection dropped
                 raise _TryAgain(DROPPED)
             _LOGGER.debug(
@@ -309,8 +309,9 @@ async def _until_dropped(
                 # A late disconnect event from an earlier connection attempt:
                 # this connection is still up
                 dropped.clear()
-            # decided here: a late event after this doesn't change it
-            link_dropped = dropped.is_set()
+            # decided here: a late event after this doesn't change it. A link
+            # that's down counts even if its event hasn't arrived yet.
+            link_dropped = dropped.is_set() or not client.is_connected
             if task.done() or link_dropped:
                 break
             drop = asyncio.ensure_future(dropped.wait())
@@ -506,8 +507,14 @@ async def _pair_gen2(
         if bonded is not None:
             bonded.set()
     else:
-        # elsewhere bond first
-        await _bond(client.pair(), bond_made)
+        # elsewhere bond first. A failed bond may still have left one, so it
+        # counts as possibly bonded from the start.
+        if bond_made is not None:
+            bond_made.set()
+        try:
+            await client.pair()
+        except Exception as ex:
+            raise _Unfinished(f"bonding failed ({ex})") from ex
         try:
             await subscribe()
         except Exception as ex:

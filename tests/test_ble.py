@@ -775,3 +775,15 @@ def test_pair_stale_event_as_handshake_ends_still_holds(
     monkeypatch.setattr(ble, "_hold_after_bond", hold)
     assert _pair()
     hold.assert_awaited_once()
+
+
+def test_pair_gen2_failed_bond_not_retried(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A failed Gen 2 bond may still have left one, so it isn't retried."""
+    (fake,) = _gen2_connections(monkeypatch, 1)
+    fake.pair = AsyncMock(side_effect=RuntimeError("error: 102"))
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    assert "bonding failed (error: 102)" in caplog.text
+    assert "reconnecting" not in caplog.text
