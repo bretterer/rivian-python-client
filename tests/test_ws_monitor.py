@@ -4,11 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import AsyncIterator, Iterator
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
@@ -894,3 +895,25 @@ async def test_subscriptions_pass_errors_to_on_error(
     await wait_for(lambda: errors)
 
     assert errors[0]["type"] == "error"
+
+
+async def test_connection_lost_while_receiving_ends_receiver_quietly(
+    monitor: WebSocketMonitor, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reset while aiohttp answers a ping ends the receiver without an error."""
+    caplog.set_level(logging.DEBUG, logger=ws_monitor.__name__)
+    websocket = MagicMock(closed=False)
+    websocket.close = AsyncMock()
+    websocket.receive = AsyncMock(
+        side_effect=aiohttp.ClientConnectionResetError(
+            "Cannot write to closing transport"
+        )
+    )
+    monitor._ws = websocket
+    monitor._connection_ack.set()
+
+    task = asyncio.ensure_future(monitor._receiver())
+    await asyncio.wait_for(task, 1)
+
+    assert task.exception() is None
+    assert "web socket connection lost" in caplog.text
