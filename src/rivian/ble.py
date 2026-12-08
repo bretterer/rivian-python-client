@@ -300,11 +300,12 @@ async def _until_dropped(
     try:
         while True:
             await asyncio.wait({task, drop}, return_when=asyncio.FIRST_COMPLETED)
-            if task.done() or not client.is_connected:
+            if client.is_connected:
+                # A late disconnect event from an earlier connection attempt:
+                # this connection is still up
+                dropped.clear()
+            if task.done() or dropped.is_set():
                 break
-            # A late disconnect event from an earlier connection attempt: this
-            # connection is still up
-            dropped.clear()
             drop = asyncio.ensure_future(dropped.wait())
     finally:
         # Being cancelled is passed on by `_cancel`: stop the handshake either way
@@ -487,8 +488,16 @@ async def _pair_gen2(
     )
     if platform.system() == "Darwin":
         # macOS bonds on its own when the subscription is refused, and asks the
-        # user to confirm
-        await _bond(subscribe(), bonded)
+        # user to confirm. It can keep the bond even if the subscription then
+        # fails or the connection drops, so from here a retry could be over a bond.
+        if bond_made is not None:
+            bond_made.set()
+        try:
+            await subscribe()
+        except Exception as ex:
+            raise _Unfinished(f"couldn't bond and subscribe ({ex})") from ex
+        if bonded is not None:
+            bonded.set()
     else:
         # elsewhere bond first
         await _bond(client.pair(), bond_made)

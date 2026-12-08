@@ -737,3 +737,41 @@ def test_pair_cancelled_stops_handshake(gen1_connections) -> None:
         assert handshake_ended.is_set()
 
     asyncio.run(run())
+
+
+def test_pair_gen2_mac_failed_subscription_not_retried(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """On macOS a failed Gen 2 subscription may leave a bond, so it isn't retried."""
+    (fake,) = _gen2_connections(monkeypatch, 1)
+    monkeypatch.setattr(ble.platform, "system", lambda: "Darwin")
+    start_notify = fake.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.GEN2_ENCRYPTED_NOTIFY_UUID:
+            raise RuntimeError("pairing cancelled")
+        await start_notify(uuid, callback)
+
+    fake.start_notify = notify
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    assert "couldn't bond and subscribe (pairing cancelled)" in caplog.text
+    assert "reconnecting" not in caplog.text
+    fake.pair.assert_not_awaited()
+
+
+def test_pair_stale_event_as_handshake_ends_still_holds(
+    gen1_connections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A late disconnect event as the handshake ends doesn't skip the hold."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+
+    async def pair_with_stale_event() -> None:
+        assert fake.raw_disconnected_callback
+        fake.raw_disconnected_callback(MagicMock())
+
+    fake.pair = AsyncMock(side_effect=pair_with_stale_event)
+    hold = AsyncMock()
+    monkeypatch.setattr(ble, "_hold_after_bond", hold)
+    assert _pair()
+    hold.assert_awaited_once()
