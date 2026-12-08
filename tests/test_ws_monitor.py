@@ -897,18 +897,30 @@ async def test_subscriptions_pass_errors_to_on_error(
     assert errors[0]["type"] == "error"
 
 
-async def test_connection_lost_while_receiving_ends_receiver_quietly(
-    monitor: WebSocketMonitor, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("when", ["receiving", "resubscribing"])
+async def test_connection_lost_closes_the_socket_quietly(
+    monitor: WebSocketMonitor, caplog: pytest.LogCaptureFixture, when: str
 ) -> None:
-    """A reset while aiohttp answers a ping ends the receiver without an error."""
+    """A reset writing to a closing connection closes it, so the monitor reconnects.
+
+    aiohttp answers pings while receiving, and resubscribing after a quiet minute
+    sends too; either can fail once the connection is closing.
+    """
     caplog.set_level(logging.DEBUG, logger=ws_monitor.__name__)
+    reset = aiohttp.ClientConnectionResetError("Cannot write to closing transport")
     websocket = MagicMock(closed=False)
-    websocket.close = AsyncMock()
-    websocket.receive = AsyncMock(
-        side_effect=aiohttp.ClientConnectionResetError(
-            "Cannot write to closing transport"
-        )
-    )
+
+    async def close() -> bool:
+        websocket.closed = True
+        return True
+
+    websocket.close = AsyncMock(side_effect=close)
+    if when == "receiving":
+        websocket.receive = AsyncMock(side_effect=reset)
+    else:
+        add_subscription(monitor)
+        websocket.receive = AsyncMock(side_effect=TimeoutError)
+        websocket.send_json = AsyncMock(side_effect=reset)
     monitor._ws = websocket
     monitor._connection_ack.set()
 
@@ -917,3 +929,7 @@ async def test_connection_lost_while_receiving_ends_receiver_quietly(
 
     assert task.exception() is None
     assert "web socket connection lost" in caplog.text
+    websocket.close.assert_awaited_once()
+    assert not monitor.connected
+    assert not monitor.connection_ack.is_set()
+    assert monitor._closed.is_set()

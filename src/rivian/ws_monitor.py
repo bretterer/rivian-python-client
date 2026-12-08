@@ -313,6 +313,12 @@ class WebSocketMonitor:
             return
         try:
             await self._receive(websocket)
+        except ConnectionError as err:
+            # Writing to a closing connection fails, as when aiohttp answers a
+            # ping while receiving or when resubscribing. Close it, so the
+            # monitor reconnects
+            self._log_message(f"web socket connection lost: {err!r}")
+            await websocket.close()
         finally:
             # A receiver restarted on an open connection keeps its ack
             if websocket.closed:
@@ -332,13 +338,7 @@ class WebSocketMonitor:
                 # aiohttp treats a timeout of 0 as no timeout, so time out here instead
                 elif (timeout := ack_deadline - loop.time()) <= 0:
                     raise TimeoutError
-                try:
-                    msg = await websocket.receive(timeout=timeout)
-                except ConnectionError as err:
-                    # aiohttp answers pings while receiving, which fails once the
-                    # connection is closing; the monitor reconnects
-                    self._log_message(f"web socket connection lost: {err!r}")
-                    break
+                msg = await websocket.receive(timeout=timeout)
                 if msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED):
                     self._log_message(msg)
                     self._close_message = msg.extra or None
