@@ -77,6 +77,7 @@ class _Unfinished(Exception):
 
 
 DROPPED = "dropped the connection before pairing was done"
+DROPPED_ONCE_BONDED = "the connection dropped once bonded"
 
 
 def vehicle_service_uuid(vas_vehicle_id: str) -> str:
@@ -128,6 +129,8 @@ async def pair_phone(
     services. `device_model` is sent to Gen 2 R1s and R2s in place of a phone's
     model. If the vehicle drops the connection before pairing is done, or
     bonding fails, it's reconnected, up to `PAIR_ATTEMPTS` attempts in all.
+    It isn't once a Gen 2 R1 or an R2 may have bonded: then it returns False,
+    and the bond needs removing before pairing again.
     """
     for attempt in range(1, PAIR_ATTEMPTS + 1):
         try:
@@ -144,7 +147,8 @@ async def pair_phone(
             return False
         except _Unfinished as ex:
             _LOGGER.debug(
-                "Bonded with %s, but it %s. Remove the bond and try again",
+                "Couldn't finish pairing with %s: %s. It may have left a bond, "
+                "so remove the bond before trying again",
                 device,
                 ex,
             )
@@ -258,22 +262,22 @@ async def _pair_once(
         if not await _until_dropped(handshake, client, dropped, bonded, bond_made):
             return False
         # Bonded: a drop from here on doesn't undo it
-        if not dropped.is_set():
+        if client.is_connected:
             await _hold_after_bond()
         _LOGGER.debug("Successfully paired with %s", client.address)
         return True
     except (_VehicleRefused, _TryAgain, _Unfinished):
         raise
     except Exception:
-        if client is not None and dropped.is_set() and not bonded.is_set():
+        if client is not None and not client.is_connected and not bonded.is_set():
             if bond_made.is_set():
-                raise _Unfinished(DROPPED) from None
+                raise _Unfinished(DROPPED_ONCE_BONDED) from None
             raise _TryAgain(DROPPED) from None
         raise
     finally:
         if client is not None:
             with contextlib.suppress(Exception):
-                if dropped.is_set():
+                if not client.is_connected:
                     async with asyncio.timeout(DROPPED_DISCONNECT_TIMEOUT):
                         await client.disconnect()
                 else:
@@ -297,6 +301,7 @@ async def _until_dropped(
     """
     task = asyncio.ensure_future(handshake)
     drop = asyncio.ensure_future(dropped.wait())
+    link_dropped = False
     try:
         while True:
             await asyncio.wait({task, drop}, return_when=asyncio.FIRST_COMPLETED)
@@ -304,7 +309,9 @@ async def _until_dropped(
                 # A late disconnect event from an earlier connection attempt:
                 # this connection is still up
                 dropped.clear()
-            if task.done() or dropped.is_set():
+            # decided here: a late event after this doesn't change it
+            link_dropped = dropped.is_set()
+            if task.done() or link_dropped:
                 break
             drop = asyncio.ensure_future(dropped.wait())
     finally:
@@ -314,14 +321,14 @@ async def _until_dropped(
         finally:
             if not task.done():
                 await _cancel(task)
-    if dropped.is_set() and bonded.is_set():
+    if link_dropped and bonded.is_set():
         _LOGGER.debug("The connection dropped after bonding, which still counts")
         return True
-    if dropped.is_set() and bond_made.is_set():
-        raise _Unfinished(DROPPED)
+    if link_dropped and bond_made.is_set():
+        raise _Unfinished(DROPPED_ONCE_BONDED)
     if task.cancelled():
         raise _TryAgain(DROPPED)
-    if not (paired := task.result()) and dropped.is_set():
+    if not (paired := task.result()) and link_dropped:
         raise _TryAgain(DROPPED)
     return paired
 
@@ -495,7 +502,7 @@ async def _pair_gen2(
         try:
             await subscribe()
         except Exception as ex:
-            raise _Unfinished(f"couldn't bond and subscribe ({ex})") from ex
+            raise _Unfinished(f"subscribing to bond failed ({ex})") from ex
         if bonded is not None:
             bonded.set()
     else:
@@ -504,7 +511,7 @@ async def _pair_gen2(
         try:
             await subscribe()
         except Exception as ex:
-            raise _Unfinished(f"couldn't subscribe once bonded ({ex})") from ex
+            raise _Unfinished(f"subscribing once bonded failed ({ex})") from ex
         if bonded is not None:
             bonded.set()
     return True

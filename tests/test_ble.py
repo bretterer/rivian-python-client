@@ -637,7 +637,7 @@ def test_pair_gen2_drop_before_subscribing_not_retried(
     with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
         assert not _pair()
     fake.pair.assert_awaited_once()
-    assert "Bonded with" in caplog.text
+    assert "the connection dropped once bonded" in caplog.text
     assert "reconnecting" not in caplog.text
 
 
@@ -656,7 +656,7 @@ def test_pair_gen2_refused_subscription_not_retried(
     fake.start_notify = notify
     with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
         assert not _pair()
-    assert "couldn't subscribe once bonded (refused)" in caplog.text
+    assert "subscribing once bonded failed (refused)" in caplog.text
     assert "reconnecting" not in caplog.text
 
 
@@ -755,7 +755,7 @@ def test_pair_gen2_mac_failed_subscription_not_retried(
     fake.start_notify = notify
     with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
         assert not _pair()
-    assert "couldn't bond and subscribe (pairing cancelled)" in caplog.text
+    assert "subscribing to bond failed (pairing cancelled)" in caplog.text
     assert "reconnecting" not in caplog.text
     fake.pair.assert_not_awaited()
 
