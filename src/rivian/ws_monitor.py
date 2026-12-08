@@ -315,8 +315,8 @@ class WebSocketMonitor:
             await self._receive(websocket)
         except ConnectionError as err:
             # Writing to a closing connection fails, as when aiohttp answers a
-            # ping while receiving or when resubscribing. Close it, so the
-            # monitor reconnects
+            # ping while receiving or when resubscribing after a quiet minute.
+            # Close it, so the monitor reconnects
             self._log_message(f"web socket connection lost: {err!r}")
             await websocket.close()
         finally:
@@ -416,7 +416,12 @@ class WebSocketMonitor:
                     continue
                 attempt = 0
                 self._log_message("web socket connection reopened")
-                await self._resubscribe_all()
+                try:
+                    await self._resubscribe_all()
+                except ConnectionError as err:
+                    # Lost again before resubscribing; close it and reconnect
+                    self._log_message(f"web socket connection lost: {err!r}")
+                    await self._ws.close()
 
     def _start_backoff(self, reason: str) -> None:
         """Hold off reconnecting after a rate limit or a missing connection_ack.

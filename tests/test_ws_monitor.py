@@ -933,3 +933,38 @@ async def test_connection_lost_closes_the_socket_quietly(
     assert not monitor.connected
     assert not monitor.connection_ack.is_set()
     assert monitor._closed.is_set()
+
+
+async def test_connection_lost_while_resubscribing_after_reconnect(
+    server: FakeServer, monitor: WebSocketMonitor
+) -> None:
+    """A reset while resubscribing after a reconnect closes it and reconnects again.
+
+    The monitor resubscribes itself after reconnecting, outside the receiver, and
+    used to stop for good when that failed.
+    """
+    server.close_code = 4403
+    server.ack_before_close = True
+    server.close_reasons = ["Forbidden"]
+    add_subscription(monitor)
+    resubscribe = monitor._resubscribe_all
+    calls = 0
+
+    async def failing_once() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise aiohttp.ClientConnectionResetError(
+                "Cannot write to closing transport"
+            )
+        await resubscribe()
+
+    with patch.object(monitor, "_resubscribe_all", failing_once):
+        await monitor.new_connection(start_monitor=True)
+        await wait_for(
+            lambda: server.connections == 3 and monitor.connection_ack.is_set()
+        )
+
+    assert calls == 2
+    assert monitor.connected
+    assert monitor.monitor and not monitor.monitor.done()
