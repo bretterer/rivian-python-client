@@ -20,6 +20,7 @@ dynamic = ["version"]
 [project.optional-dependencies]
 ble = [
     "bleak (>=0.21)",
+    "bleak-retry-connector (>=4.6.0)",
     "dbus-fast (>=2.11.0) ; sys_platform == 'linux'",
 ]
 
