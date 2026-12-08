@@ -110,6 +110,7 @@ class FakeVehicle:
 
     async def write_gatt_char(self, uuid: str, data: bytes, response=False) -> None:
         self.writes.append((uuid, data))
+        self.events.append(f"write {uuid}")
         if len(self.writes) == 1 and (reply := self.answer(data)) is not None:
             self.callbacks[ble.GEN2_NOTIFY_UUID](None, bytearray(reply))
 
@@ -156,7 +157,11 @@ def test_vehicle_service_uuid() -> None:
 def test_pair_gen2(
     vehicle, monkeypatch: pytest.MonkeyPatch, system: str, events: list[str]
 ) -> None:
-    """The handshake runs, then the phone bonds (macOS bonds on its own)."""
+    """The handshake runs, then the phone bonds (macOS bonds on its own).
+
+    Client info is sent before bonding: before pair() on Linux, and before the
+    subscription that bonds on macOS.
+    """
     monkeypatch.setattr(ble.platform, "system", lambda: system)
     fake = vehicle({ble.GEN2_PHONE_KEY_SERVICE_UUID})
 
@@ -173,7 +178,12 @@ def test_pair_gen2(
     assert client_info == pairing.build_client_info(
         SECRET, UUID(PHONE_ID).bytes, phone_nonce, b"r" * 16, "Home Assistant"
     )
-    assert fake.events == [f"notify {ble.GEN2_NOTIFY_UUID}", *events]
+    assert fake.events == [
+        f"notify {ble.GEN2_NOTIFY_UUID}",
+        f"write {ble.GEN2_WRITE_UUID}",  # hello
+        f"write {ble.GEN2_WRITE_UUID}",  # client info
+        *events,
+    ]
 
 
 def test_pair_gen2_default_model(vehicle) -> None:
@@ -730,7 +740,14 @@ def test_pair_cancelled_stops_handshake(gen1_connections) -> None:
                 MagicMock(), PHONE_ID, VAS_VEHICLE_ID, VEHICLE_KEY, PRIVATE_KEY
             )
         )
-        await writing.wait()
+        started = asyncio.ensure_future(writing.wait())
+        await asyncio.wait({started, pairing}, timeout=1)
+        started.cancel()
+        assert writing.is_set(), (
+            f"pairing ended before the write: {pairing.result()}"
+            if pairing.done()
+            else "the write didn't start"
+        )
         pairing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await pairing
