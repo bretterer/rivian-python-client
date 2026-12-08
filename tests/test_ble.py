@@ -69,6 +69,16 @@ def _vehicle_reply(phone_auth: bytes, secret: bytes = SECRET) -> bytes:
     return envelope.SerializeToString()
 
 
+def _dropping(fake: Any, callback: Callable[[Any], None]) -> Callable[[Any], None]:
+    """Mark the connection down before calling back, like the Bleak backends."""
+
+    def dropped(client: Any) -> None:
+        fake.is_connected = False
+        callback(client)
+
+    return dropped
+
+
 class FakeVehicle:
     """A connected vehicle: its services, and what it answers."""
 
@@ -343,6 +353,7 @@ class Gen1Vehicle(FakeVehicle):
         self.drop = drop
         self.vehicle_id = vehicle_id
         self.disconnected_callback: Callable[[Any], None] | None = None
+        self.raw_disconnected_callback: Callable[[Any], None] | None = None
 
     async def write_gatt_char(self, uuid: str, data: bytes, response=False) -> None:
         self.writes.append((uuid, data))
@@ -374,7 +385,8 @@ def gen1_connections(
 
         async def connect(*args: Any, disconnected_callback, **kwargs: Any):
             fake = remaining.pop(0)
-            fake.disconnected_callback = disconnected_callback
+            fake.disconnected_callback = _dropping(fake, disconnected_callback)
+            fake.raw_disconnected_callback = disconnected_callback
             return fake
 
         monkeypatch.setattr(ble, "establish_connection", connect)
@@ -581,7 +593,7 @@ def _gen2_connections(monkeypatch: pytest.MonkeyPatch, count: int) -> list[FakeV
 
     async def connect(*args: Any, disconnected_callback, **kwargs: Any):
         fake = remaining.pop(0)
-        fake.disconnected_callback = disconnected_callback  # type: ignore[attr-defined]
+        fake.disconnected_callback = _dropping(fake, disconnected_callback)  # type: ignore[attr-defined]
         return fake
 
     monkeypatch.setattr(ble, "establish_connection", connect)
@@ -605,42 +617,65 @@ def test_pair_gen1_subscription_after_bond_times_out(
     assert _pair()
 
 
-def test_pair_gen2_drop_before_subscribing_retried(
-    monkeypatch: pytest.MonkeyPatch,
+def test_pair_gen2_drop_before_subscribing_not_retried(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A Gen 2 drop once bonded but before subscribing is tried again."""
-    first, second = _gen2_connections(monkeypatch, 2)
-    start_notify = first.start_notify
+    """A Gen 2 drop once bonded, before subscribing, isn't paired or retried.
+
+    Bonding again over the bond already made can fail.
+    """
+    (fake,) = _gen2_connections(monkeypatch, 1)
+    start_notify = fake.start_notify
 
     async def notify(uuid: str, callback) -> None:
         if uuid == ble.GEN2_ENCRYPTED_NOTIFY_UUID:
-            first.disconnected_callback(first)  # type: ignore[attr-defined]
+            fake.disconnected_callback(fake)  # type: ignore[attr-defined]
             await asyncio.Event().wait()
         await start_notify(uuid, callback)
 
-    first.start_notify = notify
-    assert _pair()
-    first.pair.assert_awaited_once()
-    assert ble.GEN2_ENCRYPTED_NOTIFY_UUID in second.subscribed
+    fake.start_notify = notify
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    fake.pair.assert_awaited_once()
+    assert "Bonded with" in caplog.text
+    assert "reconnecting" not in caplog.text
 
 
-def test_pair_gen2_refused_subscription_retried(
+def test_pair_gen2_refused_subscription_not_retried(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A Gen 2 subscription refused once bonded is tried again."""
-    first, second = _gen2_connections(monkeypatch, 2)
-    start_notify = first.start_notify
+    """A Gen 2 subscription refused once bonded isn't retried."""
+    (fake,) = _gen2_connections(monkeypatch, 1)
+    start_notify = fake.start_notify
 
     async def notify(uuid: str, callback) -> None:
         if uuid == ble.GEN2_ENCRYPTED_NOTIFY_UUID:
             raise RuntimeError("refused")
         await start_notify(uuid, callback)
 
-    first.start_notify = notify
+    fake.start_notify = notify
     with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
-        assert _pair()
-    assert "couldn't subscribe once bonded (refused), reconnecting" in caplog.text
-    assert ble.GEN2_ENCRYPTED_NOTIFY_UUID in second.subscribed
+        assert not _pair()
+    assert "couldn't subscribe once bonded (refused)" in caplog.text
+    assert "reconnecting" not in caplog.text
+
+
+def test_pair_ignores_late_disconnect_while_connected(gen1_connections) -> None:
+    """A late disconnect event while this connection is still up isn't a drop."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+    write = fake.write_gatt_char
+
+    async def write_after_stale_event(uuid: str, data: bytes, response=False):
+        if uuid == ble.PHONE_ID_VEHICLE_ID_UUID:
+            # from an earlier connection attempt: this one stays connected
+            assert fake.raw_disconnected_callback
+            fake.raw_disconnected_callback(MagicMock())
+            await asyncio.sleep(0.01)
+        await write(uuid, data, response)
+
+    fake.write_gatt_char = write_after_stale_event
+    assert _pair()
+    fake.pair.assert_awaited_once()
 
 
 def test_cancel_swallows_only_the_tasks_cancellation() -> None:

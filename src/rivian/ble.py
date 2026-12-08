@@ -68,6 +68,14 @@ class _TryAgain(Exception):
     """Pairing failed in a way that reconnecting can fix."""
 
 
+class _Unfinished(Exception):
+    """Bonded, but pairing didn't finish.
+
+    Not retried: bonding again over the bond already made can fail, so the
+    bond needs removing first, which is up to the caller.
+    """
+
+
 DROPPED = "dropped the connection before pairing was done"
 
 
@@ -134,6 +142,13 @@ async def pair_phone(
         except _VehicleRefused as ex:
             _LOGGER.debug("Can't pair: %s", ex)
             return False
+        except _Unfinished as ex:
+            _LOGGER.debug(
+                "Bonded with %s, but it %s. Remove the bond and try again",
+                device,
+                ex,
+            )
+            return False
         except _TryAgain as ex:
             if attempt == PAIR_ATTEMPTS:
                 _LOGGER.debug(
@@ -180,7 +195,10 @@ async def _pair_once(
     bonding fails.
     """
     dropped = asyncio.Event()
+    # set once pairing is done, which for Gen 1 R1s is once bonded
     bonded = asyncio.Event()
+    # set once a Gen 2 R1 or an R2 has bonded, before pairing is done
+    bond_made = asyncio.Event()
 
     def disconnected(_: BleakClient) -> None:
         _LOGGER.debug("Disconnected from %s", device)
@@ -215,6 +233,7 @@ async def _pair_once(
                 private_key,
                 device_model,
                 bonded=bonded,
+                bond_made=bond_made,
             )
         elif services.get_characteristic(PHONE_ID_VEHICLE_ID_UUID):
             handshake = _pair_gen1(
@@ -236,17 +255,19 @@ async def _pair_once(
                 device,
             )
             return False
-        if not await _until_dropped(handshake, dropped, bonded):
+        if not await _until_dropped(handshake, client, dropped, bonded, bond_made):
             return False
         # Bonded: a drop from here on doesn't undo it
         if not dropped.is_set():
             await _hold_after_bond()
         _LOGGER.debug("Successfully paired with %s", client.address)
         return True
-    except (_VehicleRefused, _TryAgain):
+    except (_VehicleRefused, _TryAgain, _Unfinished):
         raise
     except Exception:
         if client is not None and dropped.is_set() and not bonded.is_set():
+            if bond_made.is_set():
+                raise _Unfinished(DROPPED) from None
             raise _TryAgain(DROPPED) from None
         raise
     finally:
@@ -261,20 +282,30 @@ async def _pair_once(
 
 async def _until_dropped(
     handshake: Coroutine[Any, Any, bool],
+    client: BleakClient,
     dropped: asyncio.Event,
     bonded: asyncio.Event,
+    bond_made: asyncio.Event,
 ) -> bool:
     """Run the handshake, stopping it as soon as the connection drops.
 
     A dropped connection otherwise goes unnoticed until the step in progress
     times out, which through a Bluetooth proxy can take over 20 seconds.
-    Raises `_TryAgain` if the connection drops before bonding is done. A drop
-    once bonded doesn't undo pairing.
+    Raises `_TryAgain` if the connection drops before bonding is done, or
+    `_Unfinished` if it drops once bonded, before pairing is done. A drop once
+    pairing is done doesn't undo it.
     """
     task = asyncio.ensure_future(handshake)
     drop = asyncio.ensure_future(dropped.wait())
     try:
-        await asyncio.wait({task, drop}, return_when=asyncio.FIRST_COMPLETED)
+        while True:
+            await asyncio.wait({task, drop}, return_when=asyncio.FIRST_COMPLETED)
+            if task.done() or not client.is_connected:
+                break
+            # A late disconnect event from an earlier connection attempt: this
+            # connection is still up
+            dropped.clear()
+            drop = asyncio.ensure_future(dropped.wait())
     finally:
         # Being cancelled is passed on by `_cancel`: stop the handshake either way
         try:
@@ -285,7 +316,9 @@ async def _until_dropped(
     if dropped.is_set() and bonded.is_set():
         _LOGGER.debug("The connection dropped after bonding, which still counts")
         return True
-    if not task.done() or task.cancelled():
+    if dropped.is_set() and bond_made.is_set():
+        raise _Unfinished(DROPPED)
+    if task.cancelled():
         raise _TryAgain(DROPPED)
     if not (paired := task.result()) and dropped.is_set():
         raise _TryAgain(DROPPED)
@@ -399,10 +432,11 @@ async def _pair_gen2(
     device_model: str,
     *,
     bonded: asyncio.Event | None = None,
+    bond_made: asyncio.Event | None = None,
 ) -> bool:
     """Pair with a Gen 2 R1 or an R2 (see `rivian.pairing`).
 
-    `bonded` is set once bonded.
+    `bond_made` is set once bonded, and `bonded` once pairing is done.
     """
     secret = get_secret_key(private_key, vehicle_key)
     phone_id_bytes = UUID(phone_id).bytes
@@ -457,11 +491,11 @@ async def _pair_gen2(
         await _bond(subscribe(), bonded)
     else:
         # elsewhere bond first
-        await _bond(client.pair(), None)
+        await _bond(client.pair(), bond_made)
         try:
             await subscribe()
         except Exception as ex:
-            raise _TryAgain(f"couldn't subscribe once bonded ({ex})") from ex
+            raise _Unfinished(f"couldn't subscribe once bonded ({ex})") from ex
         if bonded is not None:
             bonded.set()
     return True
