@@ -8,7 +8,7 @@ import sys
 import types
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import UUID
 
 import pytest
@@ -84,6 +84,7 @@ class FakeVehicle:
         self.events: list[str] = []
         self.callbacks: dict[str, Callable[[Any, bytearray], None]] = {}
         self.address = "AA:BB:CC:DD:EE:FF"
+        self.is_connected = True
         self.services = MagicMock()
         self.services.get_service.side_effect = lambda uuid: uuid in services or None
         self.services.get_characteristic.side_effect = lambda uuid: (
@@ -206,7 +207,7 @@ def test_pair_gen1(vehicle, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = vehicle({ble.PHONE_ID_VEHICLE_ID_UUID})
     assert _pair()
     gen1.assert_awaited_once_with(
-        fake, PHONE_ID, VAS_VEHICLE_ID, VEHICLE_KEY, PRIVATE_KEY
+        fake, PHONE_ID, VAS_VEHICLE_ID, VEHICLE_KEY, PRIVATE_KEY, bonded=ANY
     )
 
 
@@ -402,7 +403,10 @@ def test_pair_gives_up_after_drops(
         assert not _pair()
     assert all(len(fake.writes) == 1 for fake in fakes)
     assert caplog.text.count("reconnecting") == ble.PAIR_ATTEMPTS - 1
-    assert "Couldn't connect" in caplog.text
+    assert (
+        f"dropped the connection before pairing was done on all "
+        f"{ble.PAIR_ATTEMPTS} attempts"
+    ) in caplog.text
 
 
 def test_pair_wrong_vehicle_not_retried(
@@ -469,3 +473,99 @@ def test_pair_drop_after_bonding_still_pairs(
     monkeypatch.setattr(ble, "_hold_after_bond", hold)
     assert _pair()
     fake.pair.assert_awaited_once()
+
+
+def test_pair_drop_after_bond_before_subscribing_still_pairs(
+    gen1_connections,
+) -> None:
+    """A drop once bonded, before the subscription that follows, still pairs."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+    start_notify = fake.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID:
+            assert fake.disconnected_callback
+            fake.disconnected_callback(fake)
+            await asyncio.Event().wait()
+        await start_notify(uuid, callback)
+
+    fake.start_notify = notify
+    assert _pair()
+    fake.pair.assert_awaited_once()
+
+
+def test_pair_ignores_disconnect_before_connected(
+    gen1_connections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed connection attempt before the one returned isn't a drop."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+    connect = ble.establish_connection
+
+    async def connect_after_failed_attempt(*args: Any, disconnected_callback, **kw):
+        disconnected_callback(MagicMock())
+        return await connect(*args, disconnected_callback=disconnected_callback, **kw)
+
+    monkeypatch.setattr(ble, "establish_connection", connect_after_failed_attempt)
+    assert _pair()
+    fake.pair.assert_awaited_once()
+
+
+def test_pair_retries_when_not_connected(gen1_connections) -> None:
+    """A connection that's already down when returned is tried again."""
+    first, second = gen1_connections(Gen1Vehicle(drop=False), Gen1Vehicle(drop=False))
+    first.is_connected = False
+    assert _pair()
+    assert not first.writes
+    second.pair.assert_awaited_once()
+
+
+def test_pair_retries_drop_during_service_discovery(
+    gen1_connections, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Services missing because the connection dropped are tried again."""
+    first, second = gen1_connections(Gen1Vehicle(drop=False), Gen1Vehicle(drop=False))
+    first.services.get_characteristic.side_effect = lambda uuid: None
+
+    def lose_services(uuid: str) -> None:
+        assert first.disconnected_callback
+        first.disconnected_callback(first)
+
+    first.services.get_service.side_effect = lose_services
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert _pair()
+    assert "no phone key service" not in caplog.text
+    second.pair.assert_awaited_once()
+
+
+def test_pair_gen1_mac_retries_failed_bond(
+    gen1_connections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On macOS, a failed bond through the subscription is tried again."""
+    monkeypatch.setattr(ble.platform, "system", lambda: "Darwin")
+    first, second = gen1_connections(Gen1Vehicle(drop=False), Gen1Vehicle(drop=False))
+    start_notify = first.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID:
+            raise RuntimeError("insufficient authentication")
+        await start_notify(uuid, callback)
+
+    first.start_notify = notify
+    assert _pair()
+    assert f"notify {ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID}" in second.events
+
+
+def test_pair_gives_up_logs_last_reason(
+    gen1_connections, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Giving up says why the last attempt failed."""
+    fakes = gen1_connections(
+        *(Gen1Vehicle(drop=False) for _ in range(ble.PAIR_ATTEMPTS))
+    )
+    for fake in fakes:
+        fake.pair = AsyncMock(side_effect=RuntimeError("error: 102"))
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    assert (
+        f"couldn't bond (error: 102) on all {ble.PAIR_ATTEMPTS} attempts" in caplog.text
+    )

@@ -7,7 +7,7 @@ import contextlib
 import logging
 import platform
 import secrets
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Coroutine
 from typing import Any
 from uuid import UUID
 
@@ -121,11 +121,9 @@ async def pair_phone(
     reconnected, up to `PAIR_ATTEMPTS` attempts in all.
     """
     for attempt in range(1, PAIR_ATTEMPTS + 1):
-        dropped = asyncio.Event()
         try:
             return await _pair_once(
                 device,
-                dropped,
                 phone_id,
                 vas_vehicle_id,
                 vehicle_key,
@@ -137,7 +135,15 @@ async def pair_phone(
             return False
         except _TryAgain as ex:
             if attempt == PAIR_ATTEMPTS:
-                break
+                _LOGGER.debug(
+                    "Couldn't pair with %s: it %s on all %s attempts. Make sure "
+                    'you are in the correct vehicle and have selected "Set Up" '
+                    "for the appropriate key and try again",
+                    device,
+                    ex,
+                    PAIR_ATTEMPTS,
+                )
+                return False
             _LOGGER.debug(
                 "%s %s, reconnecting in %s s (attempt %s of %s)",
                 device,
@@ -148,25 +154,19 @@ async def pair_phone(
             )
             await asyncio.sleep(RECONNECT_DELAY)
         except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
-            _log_not_connected(device, ex)
+            _LOGGER.debug(
+                "Couldn't connect to %s. "
+                'Make sure you are in the correct vehicle and have selected "Set Up" for the appropriate key and try again'
+                "%s",
+                device,
+                ("" if isinstance(ex, asyncio.TimeoutError) else f": {ex}"),
+            )
             return False
-    _log_not_connected(device, None)
-    return False
-
-
-def _log_not_connected(device: BLEDevice, ex: Exception | None) -> None:
-    _LOGGER.debug(
-        "Couldn't connect to %s. "
-        'Make sure you are in the correct vehicle and have selected "Set Up" for the appropriate key and try again'
-        "%s",
-        device,
-        ("" if ex is None or isinstance(ex, asyncio.TimeoutError) else f": {ex}"),
-    )
+    return False  # pragma: no cover
 
 
 async def _pair_once(
     device: BLEDevice,
-    dropped: asyncio.Event,
     phone_id: str,
     vas_vehicle_id: str,
     vehicle_key: str,
@@ -175,9 +175,11 @@ async def _pair_once(
 ) -> bool:
     """Connect and pair once.
 
-    Raises `_TryAgain` if the connection drops before pairing is done, or
+    Raises `_TryAgain` if the connection drops before bonding is done, or
     bonding fails.
     """
+    dropped = asyncio.Event()
+    bonded = asyncio.Event()
 
     def disconnected(_: BleakClient) -> None:
         _LOGGER.debug("Disconnected from %s", device)
@@ -195,6 +197,12 @@ async def _pair_once(
             disconnected_callback=disconnected,
             use_services_cache=False,
         )
+        # The callback may also have been called for a failed connection
+        # attempt before this one; only drops of this connection count
+        dropped.clear()
+        if not client.is_connected:
+            dropped.set()
+            raise _TryAgain(DROPPED)
         _LOGGER.debug("Connected to %s", device)
         services = client.services
         if services.get_service(GEN2_PHONE_KEY_SERVICE_UUID):
@@ -205,12 +213,21 @@ async def _pair_once(
                 vehicle_key,
                 private_key,
                 device_model,
+                bonded=bonded,
             )
         elif services.get_characteristic(PHONE_ID_VEHICLE_ID_UUID):
             handshake = _pair_gen1(
-                client, phone_id, vas_vehicle_id, vehicle_key, private_key
+                client,
+                phone_id,
+                vas_vehicle_id,
+                vehicle_key,
+                private_key,
+                bonded=bonded,
             )
         else:
+            if dropped.is_set():
+                # services may be missing because the connection dropped
+                raise _TryAgain(DROPPED)
             _LOGGER.debug(
                 "%s has no phone key service. It's only there while the vehicle is "
                 "in Set Up. On Linux, BlueZ shows no services at all for Gen 2 R1s "
@@ -218,16 +235,17 @@ async def _pair_once(
                 device,
             )
             return False
-        if not await _until_dropped(handshake, dropped):
+        if not await _until_dropped(handshake, dropped, bonded):
             return False
         # Bonded: a drop from here on doesn't undo it
-        await _hold_after_bond()
+        if not dropped.is_set():
+            await _hold_after_bond()
         _LOGGER.debug("Successfully paired with %s", client.address)
         return True
     except (_VehicleRefused, _TryAgain):
         raise
     except Exception:
-        if client is not None and dropped.is_set():
+        if client is not None and dropped.is_set() and not bonded.is_set():
             raise _TryAgain(DROPPED) from None
         raise
     finally:
@@ -241,13 +259,16 @@ async def _pair_once(
 
 
 async def _until_dropped(
-    handshake: Coroutine[Any, Any, bool], dropped: asyncio.Event
+    handshake: Coroutine[Any, Any, bool],
+    dropped: asyncio.Event,
+    bonded: asyncio.Event,
 ) -> bool:
     """Run the handshake, stopping it as soon as the connection drops.
 
     A dropped connection otherwise goes unnoticed until the step in progress
     times out, which through a Bluetooth proxy can take over 20 seconds.
-    Raises `_TryAgain` if the connection drops first.
+    Raises `_TryAgain` if the connection drops before bonding is done. A drop
+    once bonded doesn't undo pairing.
     """
     task = asyncio.ensure_future(handshake)
     drop = asyncio.ensure_future(dropped.wait())
@@ -259,6 +280,9 @@ async def _until_dropped(
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+    if dropped.is_set() and bonded.is_set():
+        _LOGGER.debug("The connection dropped after bonding, which still counts")
+        return True
     if not task.done() or task.cancelled():
         raise _TryAgain(DROPPED)
     if not (paired := task.result()) and dropped.is_set():
@@ -272,8 +296,10 @@ async def _pair_gen1(
     vas_vehicle_id: str,
     vehicle_key: str,
     private_key: str,
+    *,
+    bonded: asyncio.Event | None = None,
 ) -> bool:
-    """Pair with a Gen 1 R1."""
+    """Pair with a Gen 1 R1. `bonded` is set once bonded."""
     vehicle_id_handler = await create_notification_handler(
         client, PHONE_ID_VEHICLE_ID_UUID
     )
@@ -306,9 +332,12 @@ async def _pair_gen1(
     if platform.system() == "Darwin":
         # Mac BLE API doesn't have an explicit way to trigger bonding
         # Instead, enable notification on protected characteristic to trigger bonding manually
-        await client.start_notify(ACTIVE_ENTRY_CHARACTERISTIC_UUID, lambda _, __: None)
+        await _bond(
+            client.start_notify(ACTIVE_ENTRY_CHARACTERISTIC_UUID, lambda _, __: None),
+            bonded,
+        )
     else:
-        await _bond(client)
+        await _bond(client.pair(), bonded)
         # Like the Rivian app, subscribe to the protected characteristic over the
         # now encrypted link once bonded
         try:
@@ -320,12 +349,17 @@ async def _pair_gen1(
     return True
 
 
-async def _bond(client: BleakClient) -> None:
-    """Bond with the vehicle. Raises `_TryAgain` if it fails."""
+async def _bond(bonding: Awaitable[Any], bonded: asyncio.Event | None) -> None:
+    """Bond with the vehicle, then set `bonded`.
+
+    Raises `_TryAgain` if it fails.
+    """
     try:
-        await client.pair()
+        await bonding
     except Exception as ex:
         raise _TryAgain(f"couldn't bond ({ex})") from ex
+    if bonded is not None:
+        bonded.set()
 
 
 async def _hold_after_bond() -> None:
@@ -345,8 +379,13 @@ async def _pair_gen2(
     vehicle_key: str,
     private_key: str,
     device_model: str,
+    *,
+    bonded: asyncio.Event | None = None,
 ) -> bool:
-    """Pair with a Gen 2 R1 or an R2 (see `rivian.pairing`)."""
+    """Pair with a Gen 2 R1 or an R2 (see `rivian.pairing`).
+
+    `bonded` is set once bonded.
+    """
     secret = get_secret_key(private_key, vehicle_key)
     phone_id_bytes = UUID(phone_id).bytes
     vehicle_id_bytes = UUID(vas_vehicle_id).bytes
@@ -390,11 +429,17 @@ async def _pair_gen2(
     # "insufficient authentication", which makes a phone bond. It only accepts
     # "Just Works" bonding in which the phone shares its identity key (IRK).
     _LOGGER.debug("Attempting to pair")
-    if platform.system() != "Darwin":
+    if platform.system() == "Darwin":
         # macOS bonds on its own when the subscription is refused, and asks the
-        # user to confirm; elsewhere bond first
-        await _bond(client)
-    await client.start_notify(GEN2_ENCRYPTED_NOTIFY_UUID, lambda _, __: None)
+        # user to confirm
+        await _bond(
+            client.start_notify(GEN2_ENCRYPTED_NOTIFY_UUID, lambda _, __: None),
+            bonded,
+        )
+    else:
+        # elsewhere bond first
+        await _bond(client.pair(), bonded)
+        await client.start_notify(GEN2_ENCRYPTED_NOTIFY_UUID, lambda _, __: None)
     return True
 
 
