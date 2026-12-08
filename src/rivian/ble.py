@@ -195,8 +195,9 @@ async def _pair_once(
 ) -> bool:
     """Connect and pair once.
 
-    Raises `_TryAgain` if the connection drops before bonding is done, or
-    bonding fails.
+    Raises `_TryAgain` if the connection drops before bonding is done, or a
+    Gen 1 R1's bonding fails. Raises `_Unfinished` if a Gen 2 R1 or an R2 may
+    have bonded but pairing isn't done.
     """
     dropped = asyncio.Event()
     # set once pairing is done, which for Gen 1 R1s is once bonded
