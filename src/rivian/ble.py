@@ -322,11 +322,15 @@ async def _until_dropped(
         finally:
             if not task.done():
                 await _cancel(task)
+    # read the handshake's error, so asyncio doesn't log it as never retrieved
+    error = None if task.cancelled() else task.exception()
     if link_dropped and bonded.is_set():
         _LOGGER.debug("The connection dropped after bonding, which still counts")
         return True
     if link_dropped and bond_made.is_set():
-        raise _Unfinished(DROPPED_ONCE_BONDED)
+        if isinstance(error, _Unfinished):
+            raise error
+        raise _Unfinished(DROPPED_ONCE_BONDED) from error
     if task.cancelled():
         raise _TryAgain(DROPPED)
     if not (paired := task.result()) and link_dropped:

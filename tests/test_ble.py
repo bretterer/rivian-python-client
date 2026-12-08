@@ -787,3 +787,20 @@ def test_pair_gen2_failed_bond_not_retried(
         assert not _pair()
     assert "bonding failed (error: 102)" in caplog.text
     assert "reconnecting" not in caplog.text
+
+
+def test_pair_gen2_bond_failing_as_link_drops_keeps_reason(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A Gen 2 bond failing as the link drops keeps its reason, and is read."""
+    (fake,) = _gen2_connections(monkeypatch, 1)
+
+    async def pair_dropping() -> None:
+        fake.disconnected_callback(fake)  # type: ignore[attr-defined]
+        raise RuntimeError("error: 102")
+
+    fake.pair = AsyncMock(side_effect=pair_dropping)
+    with caplog.at_level(logging.DEBUG):
+        assert not _pair()
+    assert "bonding failed (error: 102)" in caplog.text
+    assert "never retrieved" not in caplog.text
