@@ -7,7 +7,7 @@ import logging
 import sys
 import types
 from collections.abc import Callable
-from typing import Any, Self
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -29,6 +29,13 @@ if "bleak" not in sys.modules:
         fake_bleak.BleakScanner = MagicMock  # type: ignore[attr-defined]
         fake_bleak.BLEDevice = MagicMock  # type: ignore[attr-defined]
         sys.modules["bleak"] = fake_bleak
+if "bleak_retry_connector" not in sys.modules:
+    try:
+        import bleak_retry_connector  # noqa: F401
+    except ImportError:
+        fake_connector = types.ModuleType("bleak_retry_connector")
+        fake_connector.establish_connection = AsyncMock()  # type: ignore[attr-defined]
+        sys.modules["bleak_retry_connector"] = fake_connector
 
 from rivian import ble
 
@@ -83,12 +90,7 @@ class FakeVehicle:
             uuid in services or None
         )
         self.pair = AsyncMock(side_effect=lambda: self.events.append("pair"))
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *_: object) -> None:
-        return None
+        self.disconnect = AsyncMock()
 
     async def start_notify(self, uuid: str, callback) -> None:
         self.subscribed.append(uuid)
@@ -107,7 +109,7 @@ def vehicle(monkeypatch: pytest.MonkeyPatch) -> Callable[..., FakeVehicle]:
 
     def connect(services: set[str], **kwargs: Any) -> FakeVehicle:
         fake = FakeVehicle(services, **kwargs)
-        monkeypatch.setattr(ble, "BleakClient", lambda device, timeout: fake)
+        monkeypatch.setattr(ble, "establish_connection", AsyncMock(return_value=fake))
         return fake
 
     return connect
@@ -208,6 +210,37 @@ def test_pair_no_services(vehicle, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
         assert not _pair()
     assert "ESPHome Bluetooth proxy" in caplog.text
+
+
+def test_pair_disconnects(vehicle) -> None:
+    """The connection is closed whether pairing worked or not."""
+    fake = vehicle({ble.GEN2_PHONE_KEY_SERVICE_UUID})
+    assert _pair()
+    fake.disconnect.assert_awaited_once()
+    fake = vehicle(set())
+    assert not _pair()
+    fake.disconnect.assert_awaited_once()
+
+
+def test_pair_connects_without_services_cache(vehicle) -> None:
+    """The connection retries, and doesn't use services from an earlier one."""
+    vehicle({ble.GEN2_PHONE_KEY_SERVICE_UUID})
+    assert _pair()
+    args, kwargs = ble.establish_connection.call_args
+    assert args[0] is ble.BleakClient
+    assert kwargs["use_services_cache"] is False
+
+
+def test_pair_no_connection(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Not reaching the vehicle fails pairing without anything to disconnect."""
+    monkeypatch.setattr(
+        ble, "establish_connection", AsyncMock(side_effect=TimeoutError())
+    )
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert not _pair()
+    assert "Couldn't connect" in caplog.text
 
 
 def test_find_phone_key(monkeypatch: pytest.MonkeyPatch) -> None:

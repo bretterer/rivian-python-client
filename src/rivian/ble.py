@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import platform
 import secrets
@@ -20,6 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 
 try:
     from bleak import BleakClient, BleakScanner, BLEDevice  # type: ignore
+    from bleak_retry_connector import establish_connection  # type: ignore
 except ImportError:
     _LOGGER.error("Please install 'rivian-python-client[ble]' to use BLE features.")
     raise
@@ -44,7 +46,6 @@ GEN2_ENCRYPTED_NOTIFY_UUID = "5eaa65c0-57ee-4cf4-a3d5-a4aae20cbb0b"
 # Sent in the Gen 2 R1 and R2 handshake in place of a phone's device model
 DEFAULT_DEVICE_MODEL = "rivian-python-client"
 
-CONNECT_TIMEOUT = 10.0
 NOTIFICATION_TIMEOUT = 3.0
 GEN2_REPLY_TIMEOUT = 8.0
 
@@ -99,29 +100,40 @@ async def pair_phone(
     model.
     """
     _LOGGER.debug("Connecting to %s", device)
+    client: BleakClient | None = None
     try:
-        async with BleakClient(device, timeout=CONNECT_TIMEOUT) as client:
-            _LOGGER.debug("Connected to %s", device)
-            services = client.services
-            if services.get_service(GEN2_PHONE_KEY_SERVICE_UUID):
-                return await _pair_gen2(
-                    client,
-                    phone_id,
-                    vas_vehicle_id,
-                    vehicle_key,
-                    private_key,
-                    device_model,
-                )
-            if services.get_characteristic(PHONE_ID_VEHICLE_ID_UUID):
-                return await _pair_gen1(
-                    client, phone_id, vas_vehicle_id, vehicle_key, private_key
-                )
-            _LOGGER.debug(
-                "%s has no phone key service. It's only there while the vehicle is "
-                "in Set Up. On Linux, BlueZ shows no services at all for Gen 2 R1s "
-                "and R2s, so pair through an ESPHome Bluetooth proxy instead",
-                device,
+        # Without the services cache: the phone key service is only there while
+        # the vehicle is in Set Up, so services from an earlier connection may lack it
+        client = await establish_connection(
+            BleakClient,
+            device,
+            device.name or device.address,
+            disconnected_callback=lambda _: _LOGGER.debug(
+                "Disconnected from %s", device
+            ),
+            use_services_cache=False,
+        )
+        _LOGGER.debug("Connected to %s", device)
+        services = client.services
+        if services.get_service(GEN2_PHONE_KEY_SERVICE_UUID):
+            return await _pair_gen2(
+                client,
+                phone_id,
+                vas_vehicle_id,
+                vehicle_key,
+                private_key,
+                device_model,
             )
+        if services.get_characteristic(PHONE_ID_VEHICLE_ID_UUID):
+            return await _pair_gen1(
+                client, phone_id, vas_vehicle_id, vehicle_key, private_key
+            )
+        _LOGGER.debug(
+            "%s has no phone key service. It's only there while the vehicle is "
+            "in Set Up. On Linux, BlueZ shows no services at all for Gen 2 R1s "
+            "and R2s, so pair through an ESPHome Bluetooth proxy instead",
+            device,
+        )
     except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
         _LOGGER.debug(
             "Couldn't connect to %s. "
@@ -130,6 +142,10 @@ async def pair_phone(
             device,
             ("" if isinstance(ex, asyncio.TimeoutError) else f": {ex}"),
         )
+    finally:
+        if client is not None:
+            with contextlib.suppress(Exception):
+                await client.disconnect()
     return False
 
 
