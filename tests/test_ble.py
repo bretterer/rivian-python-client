@@ -672,3 +672,33 @@ def test_cancel_swallows_only_the_tasks_cancellation() -> None:
             await waiting
 
     asyncio.run(run())
+
+
+def test_pair_cancelled_stops_handshake(gen1_connections) -> None:
+    """Cancelling pairing while a write is in progress ends the handshake too."""
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+    writing = asyncio.Event()
+    handshake_ended = asyncio.Event()
+
+    async def blocked_write(uuid: str, data: bytes, response=False) -> None:
+        writing.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            handshake_ended.set()
+
+    fake.write_gatt_char = blocked_write
+
+    async def run() -> None:
+        pairing = asyncio.ensure_future(
+            ble.pair_phone(
+                MagicMock(), PHONE_ID, VAS_VEHICLE_ID, VEHICLE_KEY, PRIVATE_KEY
+            )
+        )
+        await writing.wait()
+        pairing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pairing
+        assert handshake_ended.is_set()
+
+    asyncio.run(run())

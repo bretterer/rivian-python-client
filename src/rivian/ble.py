@@ -276,9 +276,12 @@ async def _until_dropped(
     try:
         await asyncio.wait({task, drop}, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        await _cancel(drop)
-        if not task.done():
-            await _cancel(task)
+        # Being cancelled is passed on by `_cancel`: stop the handshake either way
+        try:
+            await _cancel(drop)
+        finally:
+            if not task.done():
+                await _cancel(task)
     if dropped.is_set() and bonded.is_set():
         _LOGGER.debug("The connection dropped after bonding, which still counts")
         return True
