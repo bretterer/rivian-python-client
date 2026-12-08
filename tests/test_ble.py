@@ -804,3 +804,24 @@ def test_pair_gen2_bond_failing_as_link_drops_keeps_reason(
         assert not _pair()
     assert "bonding failed (error: 102)" in caplog.text
     assert "never retrieved" not in caplog.text
+
+
+def test_cancel_ignores_earlier_cancel_count() -> None:
+    """A cancel count left from before doesn't make cancelling a task raise."""
+
+    async def run() -> None:
+        current = asyncio.current_task()
+        assert current
+        # a cancellation that was caught earlier, without uncancel()
+        current.cancel()
+        try:
+            await asyncio.sleep(1)
+        except asyncio.CancelledError:
+            pass
+        assert current.cancelling()
+        waiter = asyncio.ensure_future(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        await ble._cancel(waiter)
+        assert waiter.cancelled()
+
+    asyncio.run(run())

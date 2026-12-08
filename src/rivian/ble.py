@@ -341,13 +341,17 @@ async def _until_dropped(
 async def _cancel(task: asyncio.Future[Any]) -> None:
     """Cancel the task and wait for it to end, ignoring how it ends.
 
-    Being cancelled while waiting for it is still passed on.
+    Being cancelled while waiting for it is still passed on. A cancellation
+    already under way when called is left to carry on by itself: this only runs
+    in cleanup, which it's passing through.
     """
+    current = asyncio.current_task()
+    cancelling = current.cancelling() if current else 0
     task.cancel()
     try:
         await task
     except asyncio.CancelledError:
-        if (current := asyncio.current_task()) and current.cancelling():
+        if current and current.cancelling() > cancelling:
             raise
     except Exception:  # pylint: disable=broad-except # noqa: BLE001, S110
         pass
