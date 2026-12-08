@@ -569,3 +569,106 @@ def test_pair_gives_up_logs_last_reason(
     assert (
         f"couldn't bond (error: 102) on all {ble.PAIR_ATTEMPTS} attempts" in caplog.text
     )
+
+
+def _gen2_connections(monkeypatch: pytest.MonkeyPatch, count: int) -> list[FakeVehicle]:
+    """Connect to a new Gen 2 vehicle on each attempt, on Linux."""
+    monkeypatch.setattr(ble, "POST_BOND_HOLD", 0)
+    monkeypatch.setattr(ble, "RECONNECT_DELAY", 0)
+    monkeypatch.setattr(ble.platform, "system", lambda: "Linux")
+    fakes = [FakeVehicle({ble.GEN2_PHONE_KEY_SERVICE_UUID}) for _ in range(count)]
+    remaining = list(fakes)
+
+    async def connect(*args: Any, disconnected_callback, **kwargs: Any):
+        fake = remaining.pop(0)
+        fake.disconnected_callback = disconnected_callback  # type: ignore[attr-defined]
+        return fake
+
+    monkeypatch.setattr(ble, "establish_connection", connect)
+    return fakes
+
+
+def test_pair_gen1_subscription_after_bond_times_out(
+    gen1_connections, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unanswered subscription once bonded doesn't hold up pairing."""
+    monkeypatch.setattr(ble, "NOTIFICATION_TIMEOUT", 0.01)
+    (fake,) = gen1_connections(Gen1Vehicle(drop=False))
+    start_notify = fake.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.ACTIVE_ENTRY_CHARACTERISTIC_UUID:
+            await asyncio.Event().wait()
+        await start_notify(uuid, callback)
+
+    fake.start_notify = notify
+    assert _pair()
+
+
+def test_pair_gen2_drop_before_subscribing_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Gen 2 drop once bonded but before subscribing is tried again."""
+    first, second = _gen2_connections(monkeypatch, 2)
+    start_notify = first.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.GEN2_ENCRYPTED_NOTIFY_UUID:
+            first.disconnected_callback(first)  # type: ignore[attr-defined]
+            await asyncio.Event().wait()
+        await start_notify(uuid, callback)
+
+    first.start_notify = notify
+    assert _pair()
+    first.pair.assert_awaited_once()
+    assert ble.GEN2_ENCRYPTED_NOTIFY_UUID in second.subscribed
+
+
+def test_pair_gen2_refused_subscription_retried(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A Gen 2 subscription refused once bonded is tried again."""
+    first, second = _gen2_connections(monkeypatch, 2)
+    start_notify = first.start_notify
+
+    async def notify(uuid: str, callback) -> None:
+        if uuid == ble.GEN2_ENCRYPTED_NOTIFY_UUID:
+            raise RuntimeError("refused")
+        await start_notify(uuid, callback)
+
+    first.start_notify = notify
+    with caplog.at_level(logging.DEBUG, logger="rivian.ble"):
+        assert _pair()
+    assert "couldn't subscribe once bonded (refused), reconnecting" in caplog.text
+    assert ble.GEN2_ENCRYPTED_NOTIFY_UUID in second.subscribed
+
+
+def test_cancel_swallows_only_the_tasks_cancellation() -> None:
+    """Cancelling a task ends quietly, but being cancelled meanwhile isn't lost."""
+
+    async def run() -> None:
+        quiet = asyncio.ensure_future(asyncio.Event().wait())
+        await asyncio.sleep(0)
+        await ble._cancel(quiet)
+        assert quiet.cancelled()
+
+        unwound = asyncio.Event()
+
+        async def slow_to_stop() -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await unwound.wait()
+                raise
+
+        stubborn = asyncio.ensure_future(slow_to_stop())
+        await asyncio.sleep(0)
+        waiting = asyncio.ensure_future(ble._cancel(stubborn))
+        await asyncio.sleep(0)
+        waiting.cancel()
+        await asyncio.sleep(0)
+        unwound.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+
+    asyncio.run(run())

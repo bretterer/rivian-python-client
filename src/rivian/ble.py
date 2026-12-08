@@ -8,6 +8,7 @@ import logging
 import platform
 import secrets
 from collections.abc import Awaitable, Coroutine
+from functools import partial
 from typing import Any
 from uuid import UUID
 
@@ -117,8 +118,8 @@ async def pair_phone(
     must be in Set Up for it. This finishes the process to enable cloud and local
     vehicle control. Gen 1 R1s are told apart from Gen 2 R1s and R2s by their
     services. `device_model` is sent to Gen 2 R1s and R2s in place of a phone's
-    model. If the vehicle drops the connection before pairing is done, it's
-    reconnected, up to `PAIR_ATTEMPTS` attempts in all.
+    model. If the vehicle drops the connection before pairing is done, or
+    bonding fails, it's reconnected, up to `PAIR_ATTEMPTS` attempts in all.
     """
     for attempt in range(1, PAIR_ATTEMPTS + 1):
         try:
@@ -275,11 +276,9 @@ async def _until_dropped(
     try:
         await asyncio.wait({task, drop}, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        drop.cancel()
+        await _cancel(drop)
         if not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+            await _cancel(task)
     if dropped.is_set() and bonded.is_set():
         _LOGGER.debug("The connection dropped after bonding, which still counts")
         return True
@@ -288,6 +287,21 @@ async def _until_dropped(
     if not (paired := task.result()) and dropped.is_set():
         raise _TryAgain(DROPPED)
     return paired
+
+
+async def _cancel(task: asyncio.Future[Any]) -> None:
+    """Cancel the task and wait for it to end, ignoring how it ends.
+
+    Being cancelled while waiting for it is still passed on.
+    """
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        if (current := asyncio.current_task()) and current.cancelling():
+            raise
+    except Exception:  # pylint: disable=broad-except # noqa: BLE001, S110
+        pass
 
 
 async def _pair_gen1(
@@ -339,11 +353,12 @@ async def _pair_gen1(
     else:
         await _bond(client.pair(), bonded)
         # Like the Rivian app, subscribe to the protected characteristic over the
-        # now encrypted link once bonded
+        # now encrypted link once bonded. It's optional: the bond is what counts.
         try:
-            await client.start_notify(
-                ACTIVE_ENTRY_CHARACTERISTIC_UUID, lambda _, __: None
-            )
+            async with asyncio.timeout(NOTIFICATION_TIMEOUT):
+                await client.start_notify(
+                    ACTIVE_ENTRY_CHARACTERISTIC_UUID, lambda _, __: None
+                )
         except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
             _LOGGER.debug("Couldn't subscribe after pairing: %s", ex)
     return True
@@ -428,18 +443,24 @@ async def _pair_gen2(
     # The vehicle answers subscribing to the encrypted characteristic with
     # "insufficient authentication", which makes a phone bond. It only accepts
     # "Just Works" bonding in which the phone shares its identity key (IRK).
+    # Pairing is only done once subscribed, so `bonded` is set after that.
     _LOGGER.debug("Attempting to pair")
+    subscribe = partial(
+        client.start_notify, GEN2_ENCRYPTED_NOTIFY_UUID, lambda _, __: None
+    )
     if platform.system() == "Darwin":
         # macOS bonds on its own when the subscription is refused, and asks the
         # user to confirm
-        await _bond(
-            client.start_notify(GEN2_ENCRYPTED_NOTIFY_UUID, lambda _, __: None),
-            bonded,
-        )
+        await _bond(subscribe(), bonded)
     else:
         # elsewhere bond first
-        await _bond(client.pair(), bonded)
-        await client.start_notify(GEN2_ENCRYPTED_NOTIFY_UUID, lambda _, __: None)
+        await _bond(client.pair(), None)
+        try:
+            await subscribe()
+        except Exception as ex:
+            raise _TryAgain(f"couldn't subscribe once bonded ({ex})") from ex
+        if bonded is not None:
+            bonded.set()
     return True
 
 
