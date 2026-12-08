@@ -283,7 +283,11 @@ class WebSocketMonitor:
                 del self._subscriptions[_id]
                 if self.connected:
                     assert self._ws
-                    await self._ws.send_json({"id": _id, "type": "complete"})
+                    try:
+                        await self._ws.send_json({"id": _id, "type": "complete"})
+                    except ConnectionError as err:
+                        # Closing anyway, so the subscription ends with it
+                        self._log_message(f"web socket connection lost: {err!r}")
                 if not self._subscriptions:
                     # Don't keep a connection open with nothing on it; the next
                     # subscription reconnects
@@ -410,18 +414,20 @@ class WebSocketMonitor:
                     await self.new_connection()
                 except Exception as ex:  # pylint: disable=broad-except # noqa: BLE001
                     self._log_message(ex, True)
-                if not self._ws or self._ws.closed:
-                    await asyncio.sleep(min(1 * 2**attempt + uniform(0, 1), 300))
-                    attempt += 1
-                    continue
-                attempt = 0
-                self._log_message("web socket connection reopened")
-                try:
-                    await self._resubscribe_all()
-                except ConnectionError as err:
-                    # Lost again before resubscribing; close it and reconnect
-                    self._log_message(f"web socket connection lost: {err!r}")
-                    await self._ws.close()
+                if (websocket := self._ws) and not websocket.closed:
+                    self._log_message("web socket connection reopened")
+                    try:
+                        await self._resubscribe_all()
+                    except ConnectionError as err:
+                        # Lost again before resubscribing: close this connection,
+                        # not one opened meanwhile, and wait before reconnecting
+                        self._log_message(f"web socket connection lost: {err!r}")
+                        await websocket.close()
+                    else:
+                        attempt = 0
+                        continue
+                await asyncio.sleep(min(1 * 2**attempt + uniform(0, 1), 300))
+                attempt += 1
 
     def _start_backoff(self, reason: str) -> None:
         """Hold off reconnecting after a rate limit or a missing connection_ack.
