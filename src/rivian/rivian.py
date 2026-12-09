@@ -609,7 +609,7 @@ class Rivian:
     ) -> ClientResponse:
         """Delete a departure schedule for a vehicle.
 
-        This does not stop preconditioning that the schedule has already started.
+        This also stops preconditioning that the schedule has already started.
         """
         url = GRAPHQL_GATEWAY
         headers = BASE_HEADERS | {
