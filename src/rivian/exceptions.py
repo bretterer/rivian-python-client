@@ -39,3 +39,11 @@ class RivianPhoneLimitReachedError(RivianApiException):
 
 class RivianBadRequestError(RivianApiException):
     """Rivian API bad request."""
+
+
+class RivianSchemaError(RivianApiException):
+    """Rivian's API doesn't have an operation or field the query asked for."""
+
+
+class RivianClientRejectedError(RivianApiException):
+    """Rivian refused this client: the login needs what only the Rivian app can send."""

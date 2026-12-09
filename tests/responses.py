@@ -10,8 +10,6 @@ AUTHENTICATION_RESPONSE = {
     "data": {
         "login": {
             "__typename": "MobileLoginResponse",
-            "accessToken": "valid_access_token",
-            "refreshToken": "valid_refresh_token",
             "userSessionToken": "valid_user_session_token",
         }
     }
@@ -20,11 +18,20 @@ AUTHENTICATION_OTP_RESPONSE = {
     "data": {
         "loginWithOTP": {
             "__typename": "MobileLoginResponse",
-            "accessToken": "token",
-            "refreshToken": "token",
             "userSessionToken": "token",
         }
     }
+}
+AUTHENTICATION_OTP_V2_RESPONSE = {
+    "data": {
+        "loginWithOTPV2": {
+            "__typename": "MobileLoginResponse",
+            "userSessionToken": "v2_token",
+        }
+    }
+}
+RESEND_OTP_RESPONSE = {
+    "data": {"resendOTPCode": {"success": True, "otpToken": "new_otp_token"}}
 }
 CSRF_TOKEN_RESPONSE = {
     "data": {
@@ -40,6 +47,33 @@ OTP_TOKEN_RESPONSE = {
         "login": {
             "__typename": "MobileMFALoginResponse",
             "otpToken": "token",
+            "targetChannel": {
+                "__typename": "MfaEmailChannel",
+                "mfaId": "email_id",
+                "default": True,
+                "email": "j***@example.com",
+            },
+            "channels": [
+                {
+                    "__typename": "MfaEmailChannel",
+                    "mfaId": "email_id",
+                    "default": True,
+                    "email": "j***@example.com",
+                },
+                {
+                    "__typename": "MfaPhoneChannel",
+                    "mfaId": "phone_id",
+                    "default": False,
+                    "phone": "***-***-1234",
+                },
+                {
+                    "__typename": "MfaAuthenticatorChannel",
+                    "mfaId": "app_id",
+                    "default": False,
+                    "nickname": "Phone app",
+                },
+                {"__typename": "MfaFutureChannel"},
+            ],
         }
     }
 }
