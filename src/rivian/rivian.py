@@ -951,11 +951,7 @@ class Rivian:
         if departure_time is not None and departure_time.tzinfo is None:
             raise RivianBadRequestError("Departure time needs a time zone")
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         variables: dict[str, Any] = {
             "vehicle": vehicle_id,
             "waypoints": [
