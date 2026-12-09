@@ -36,7 +36,7 @@ from rivian.exceptions import (
 )
 from rivian.parallax import UNLOCK_RVM, encode_unlock
 from rivian.parallax.proto import command_pb2, operation_pb2
-from rivian.rivian import _CHARGING_NETWORK_IDS
+from rivian.rivian import CHARGING_NETWORK_IDS
 from rivian.utils import generate_key_pair
 
 from .responses import (
@@ -49,6 +49,7 @@ from .responses import (
     DEPART_NOW_RESPONSE,
     OTP_TOKEN_RESPONSE,
     PLACES_RESPONSE,
+    PLAN_TRIP_RESPONSE,
     RESEND_OTP_RESPONSE,
     SEND_LOCATION_TO_VEHICLE_RESPONSE,
     SEND_PARALLAX_COMMAND_RESPONSE,
@@ -690,7 +691,7 @@ async def test_trips(aresponses: ResponsesMockServer) -> None:
         assert waypoints[-1]["minArrivalSoC"] == 30
         assert "minArrivalSoC" not in waypoints[0]
         assert [n["networkId"] for n in attrs["preferences"]["networks"]] == list(
-            _CHARGING_NETWORK_IDS
+            CHARGING_NETWORK_IDS
         )
         assert not await rivian.send_trip_to_vehicle("vehicle_id", (40.1, -92.5), stops)
         for bad in ({"stops": []}, {"min_arrival_soc": 101}):
@@ -707,6 +708,120 @@ async def test_trips(aresponses: ResponsesMockServer) -> None:
             "vehicleId": "vehicle_id",
         }
         assert not await rivian.end_trip("vehicle_id", "user")
+
+
+async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
+    """Test planning a trip."""
+    no_route = {"data": {"planTrip2": {"plans": [], "status": "NO_ROUTE_FOUND"}}}
+    requests = capture_requests(
+        aresponses, PLAN_TRIP_RESPONSE, no_route, PLAN_TRIP_RESPONSE, no_route
+    )
+    async with aiohttp.ClientSession():
+        rivian = Rivian(
+            csrf_token="csrf",
+            app_session_token="token",
+            user_session_token="token",
+        )
+
+        origin = (34.421, -119.698)
+        stops = [(34.428, -119.875), (37.775, -122.419)]
+        plan = PLAN_TRIP_RESPONSE["data"]["planTrip2"]
+        base = {
+            "vehicle": "vehicle_id",
+            "waypoints": [
+                {"latitude": 34.421, "longitude": -119.698},
+                {"latitude": 34.428, "longitude": -119.875},
+                {"latitude": 37.775, "longitude": -122.419},
+            ],
+            "targetArrivalSocPercent": 20,
+        }
+
+        assert await rivian.plan_trip("vehicle_id", origin, stops, 30, 60) == plan
+        assert requests[0]["variables"] == base | {
+            "targetArrivalSocPercent": 30,
+            "startingSoc": 60,
+        }
+
+        # an input that isn't given is left out, for the planner's own default;
+        # the status says why there is no plan
+        assert await rivian.plan_trip("vehicle_id", origin, stops) == {
+            "plans": [],
+            "status": "NO_ROUTE_FOUND",
+        }
+        assert requests[1]["variables"] == base
+
+        # every other input is sent when it's given
+        planned = await rivian.plan_trip(
+            "vehicle_id",
+            origin,
+            stops,
+            starting_range_meters=150000,
+            min_charger_arrival_soc=30.5,
+            drive_mode="DISTANCE",
+            trailer_profile="TRAILER_1",
+            has_adapter=False,
+            network_preferences={"10001": 1, "10050": 0},
+            avoid_highways=True,
+            departure_time=datetime(2026, 12, 9, 17, tzinfo=UTC),
+        )
+        assert planned == plan
+        assert requests[2]["variables"] == base | {
+            "startingRangeMeters": 150000,
+            "chargerArrivalSocPercent": 30.5,
+            "driveMode": "DISTANCE",
+            "trailerProfile": "TRAILER_1",
+            "hasAdapter": False,
+            "networkPreferences": [
+                {"networkId": "10001", "preference": 1},
+                {"networkId": "10050", "preference": 0},
+            ],
+            "routePreferences": {
+                "avoidTolls": False,
+                "avoidFerries": False,
+                "avoidHighways": True,
+            },
+            # milliseconds
+            "departureTime": 1796835600000,
+        }
+        # each one is declared in the query and passed to the planner
+        query = requests[2]["query"]
+        for name in requests[2]["variables"]:
+            assert f"${name}:" in query
+            assert f"{name}: ${name}" in query
+        assert "$chargerArrivalSocPercent: Float" in query
+        assert "waypoints { waypointType isSystemAdded requestWaypointsIndex" in query
+        assert "socBelowLimitAtDestination" in query
+
+        # one route flag, even False, sends all three, as the planner refuses fewer;
+        # no networks are no preference; a charger arrival charge of 0 is sent
+        await rivian.plan_trip(
+            "vehicle_id",
+            origin,
+            stops,
+            avoid_tolls=False,
+            network_preferences={},
+            min_charger_arrival_soc=0,
+        )
+        assert requests[3]["variables"] == base | {
+            "chargerArrivalSocPercent": 0,
+            "routePreferences": {
+                "avoidTolls": False,
+                "avoidFerries": False,
+                "avoidHighways": False,
+            },
+        }
+
+        for bad in (
+            {"stops": []},
+            {"min_arrival_soc": 101},
+            {"min_charger_arrival_soc": 101},
+            {"min_charger_arrival_soc": -1},
+            # a time without a zone would be read as this machine's
+            {"departure_time": datetime(2026, 12, 9, 17)},
+        ):
+            with pytest.raises(RivianBadRequestError):
+                await rivian.plan_trip("vehicle_id", (0, 0), **({"stops": stops} | bad))
+        assert len(requests) == 4
 
 
 async def test_start_gear_guard_live_stream(aresponses: ResponsesMockServer) -> None:

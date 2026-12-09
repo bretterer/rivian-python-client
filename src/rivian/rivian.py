@@ -9,7 +9,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Self
 
 import aiohttp
@@ -87,8 +87,8 @@ QUERY_TEMPLATE_MAP = TEMPLATE_MAP | {"gnssLocation": QUERY_LOCATION_TEMPLATE}
 
 # Charging network ids the Rivian app sends with a trip. The vehicle plans its own
 # charging stops, and these were a soft preference with no visible effect, so all
-# are always sent.
-_CHARGING_NETWORK_IDS = (
+# are always sent. `plan_trip` takes them to plan the same trip.
+CHARGING_NETWORK_IDS = (
     "10001",  # Rivian Adventure
     "10002",  # Rivian Waypoints
     "10025",  # ChargePoint
@@ -876,6 +876,134 @@ class Rivian:
         }
         return await self.__graphql_query(headers, url, graphql_json)
 
+    async def plan_trip(
+        self,
+        vehicle_id: str,
+        origin: tuple[float, float],
+        stops: list[tuple[float, float]],
+        min_arrival_soc: int = 20,
+        starting_soc: float | None = None,
+        *,
+        starting_range_meters: float | None = None,
+        min_charger_arrival_soc: float | None = None,
+        drive_mode: str | None = None,
+        trailer_profile: str | None = None,
+        has_adapter: bool | None = None,
+        network_preferences: dict[str, int] | None = None,
+        avoid_tolls: bool | None = None,
+        avoid_ferries: bool | None = None,
+        avoid_highways: bool | None = None,
+        departure_time: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Plan a trip with Rivian's trip planner, without sending it to a vehicle.
+
+        `origin` and `stops` are (latitude, longitude), in order. The planner adds
+        charging stops to arrive with at least `min_arrival_soc` percent, leaving
+        with `starting_soc` percent, or a full battery without one.
+
+        The rest are the planner's other inputs. Each is left out of the request
+        when it isn't given, and the planner then uses its own default:
+
+        - `starting_range_meters`: the range to leave with. In testing it didn't
+          change a plan.
+        - `min_charger_arrival_soc`: the planner's `chargerArrivalSocPercent`, the
+          least charge, in percent, to reach each charging stop with. In testing 10
+          planned the same as leaving it out, and 0 let a stop be reached nearly
+          empty.
+        - `drive_mode`: "EVERYDAY", "DISTANCE", "SPORT", "WINTER", "OFF_ROAD_AUTO",
+          "OFF_ROAD_SAND", "OFF_ROAD_ROCKS", "OFF_ROAD_SPORT_AUTO" or
+          "OFF_ROAD_SPORT_DRIFT".
+        - `trailer_profile`: "DEFAULT", "TRAILER_1", "TRAILER_2", "TRAILER_3" or
+          "NONE".
+        - `has_adapter`: False keeps to chargers that need no adapter.
+        - `network_preferences`: a whole number for each charging network id. The
+          app sends 1 for each network the driver chose, as in `{"10001": 1}`. In
+          testing a network at 0 was still used.
+        - `avoid_tolls`, `avoid_ferries`, `avoid_highways`: giving any one sends all
+          three, the others as False, as the planner refuses fewer.
+        - `departure_time`: when to leave, with a time zone. It moves the arrival
+          and departure times of the waypoints, not the drive time.
+
+        To plan the trip `send_trip_to_vehicle` sends, as the app does, give
+        `has_adapter` True, an `avoid_` flag as False and each network in
+        `CHARGING_NETWORK_IDS` at 1.
+
+        Returns the planner's answer: its `status` and its `plans`, so far one, or
+        none when there is no route. The status is "OK", "NO_ROUTE_FOUND" or
+        "FAILED_TO_ARRIVE_ABOVE_TARGET", which in testing came with a plan that
+        reaches a charging stop below `min_charger_arrival_soc`, or below the
+        planner's own aim without one. A plan's `summary` has the drive, charging
+        and total time in seconds, the distance in meters and the charge on arrival.
+        Its `waypoints` are the origin, the stops and the charging stops the planner
+        added. Those have a `charger`, and `isSystemAdded` true where the others
+        have it false. Drive times don't account for traffic.
+        """
+        if not stops:
+            raise RivianBadRequestError("A trip needs at least one stop")
+        if not 0 <= min_arrival_soc <= 100:
+            raise RivianBadRequestError("Minimum arrival charge must be 0 to 100")
+        if (
+            min_charger_arrival_soc is not None
+            and not 0 <= min_charger_arrival_soc <= 100
+        ):
+            # the planner ignores one outside the range
+            raise RivianBadRequestError("Charger arrival charge must be 0 to 100")
+        if departure_time is not None and departure_time.tzinfo is None:
+            raise RivianBadRequestError("Departure time needs a time zone")
+        url = GRAPHQL_GATEWAY
+        headers = BASE_HEADERS | {
+            "Csrf-Token": self._csrf_token,
+            "A-Sess": self._app_session_token,
+            "U-Sess": self._user_session_token,
+        }
+        variables: dict[str, Any] = {
+            "vehicle": vehicle_id,
+            "waypoints": [
+                {"latitude": latitude, "longitude": longitude}
+                for latitude, longitude in [origin, *stops]
+            ],
+            "targetArrivalSocPercent": min_arrival_soc,
+        }
+        variables |= {
+            "startingSoc": starting_soc,
+            "startingRangeMeters": starting_range_meters,
+            "chargerArrivalSocPercent": min_charger_arrival_soc,
+            "driveMode": drive_mode,
+            "trailerProfile": trailer_profile,
+            "hasAdapter": has_adapter,
+        }
+        if network_preferences:
+            variables["networkPreferences"] = [
+                {"networkId": network_id, "preference": preference}
+                for network_id, preference in network_preferences.items()
+            ]
+        if any(
+            avoid is not None for avoid in (avoid_tolls, avoid_ferries, avoid_highways)
+        ):
+            # the planner refuses route preferences without all three
+            variables["routePreferences"] = {
+                "avoidTolls": bool(avoid_tolls),
+                "avoidFerries": bool(avoid_ferries),
+                "avoidHighways": bool(avoid_highways),
+            }
+        if departure_time is not None:
+            # in milliseconds: the planner takes seconds for a time in 1970
+            variables["departureTime"] = int(departure_time.timestamp() * 1000)
+        variables = {
+            name: value for name, value in variables.items() if value is not None
+        }
+        graphql_json = {
+            "operationName": "planTripWithMultiStopV2",
+            "query": "query planTripWithMultiStopV2($waypoints: [RequestWaypointInput!]!, $vehicle: String!, $startingSoc: Float, $startingRangeMeters: Float, $targetArrivalSocPercent: Float, $chargerArrivalSocPercent: Float, $driveMode: DriveMode, $networkPreferences: [NetworkPreference!], $trailerProfile: TripPlanTrailerProfile, $hasAdapter: Boolean, $routePreferences: RoutePreferences, $departureTime: UnixTimestamp) { planTrip2(waypoints: $waypoints, vehicle: $vehicle, startingSoc: $startingSoc, startingRangeMeters: $startingRangeMeters, targetArrivalSocPercent: $targetArrivalSocPercent, chargerArrivalSocPercent: $chargerArrivalSocPercent, driveMode: $driveMode, networkPreferences: $networkPreferences, trailerProfile: $trailerProfile, hasAdapter: $hasAdapter, routePreferences: $routePreferences, departureTime: $departureTime) { plans { driveLegs { distanceMeters durationSeconds energyConsumptionKwh } waypoints { waypointType isSystemAdded requestWaypointsIndex latitude longitude charger { entityId name maxPowerKw chargeDurationSeconds adapterRequired } arrivalSOCPercent departureSOCPercent arrivalTimeUTC departureTimeUTC distanceFromOriginMeters } summary { destinationReachable socBelowLimitAtDestination totalChargeDurationSeconds totalDriveDurationSeconds totalDriveDistanceMeters totalTripDurationSeconds arrivalSOCPercent arrivalRangeMeters } } status } }",
+            "variables": variables,
+        }
+
+        response = await self.__graphql_query(headers, url, graphql_json)
+        if response.status == 200:
+            data = await response.json()
+            return data.get("data", {}).get("planTrip2") or {}
+        return {}
+
     async def send_trip_to_vehicle(
         self,
         vehicle_id: str,
@@ -918,7 +1046,7 @@ class Rivian:
                         "avoidAdapterRequired": False,
                         "networks": [
                             {"networkId": network_id}
-                            for network_id in _CHARGING_NETWORK_IDS
+                            for network_id in CHARGING_NETWORK_IDS
                         ],
                     },
                     "requiresWakeup": True,
