@@ -16,7 +16,7 @@ import aiohttp
 import pytest
 from aresponses import ResponsesMockServer
 
-from rivian import Rivian
+from rivian import MfaChannel, Rivian
 from rivian.const import (
     VEHICLE_STATE_PROPERTIES,
     VEHICLE_STATES_SUBSCRIPTION_ONLY_PROPERTIES,
@@ -26,9 +26,11 @@ from rivian.exceptions import (
     RivianApiException,
     RivianApiRateLimitError,
     RivianBadRequestError,
+    RivianClientRejectedError,
     RivianDataError,
     RivianInvalidOTP,
     RivianPhoneLimitReachedError,
+    RivianSchemaError,
     RivianTemporarilyLockedError,
     RivianUnauthenticated,
 )
@@ -39,6 +41,7 @@ from rivian.utils import generate_key_pair
 
 from .responses import (
     AUTHENTICATION_OTP_RESPONSE,
+    AUTHENTICATION_OTP_V2_RESPONSE,
     AUTHENTICATION_RESPONSE,
     CREATE_DEPARTURE_SCHEDULE_RESPONSE,
     CSRF_TOKEN_RESPONSE,
@@ -46,6 +49,7 @@ from .responses import (
     DEPART_NOW_RESPONSE,
     OTP_TOKEN_RESPONSE,
     PLACES_RESPONSE,
+    RESEND_OTP_RESPONSE,
     SEND_LOCATION_TO_VEHICLE_RESPONSE,
     SEND_PARALLAX_COMMAND_RESPONSE,
     SEND_VEHICLE_OPERATION_RESPONSE,
@@ -87,9 +91,8 @@ async def test_authentication(aresponses: ResponsesMockServer) -> None:
         Rivian(csrf_token="token", app_session_token="token") as rivian,
     ):
         await rivian.authenticate("username", "password")
-        assert rivian._access_token == "valid_access_token"
-        assert rivian._refresh_token == "valid_refresh_token"
-        assert rivian._user_session_token == "valid_user_session_token"
+        assert not rivian.otp_needed
+        assert rivian.user_session_token == "valid_user_session_token"
 
 
 async def test_invalid_authentication(aresponses: ResponsesMockServer) -> None:
@@ -121,13 +124,24 @@ async def test_authentication_with_otp(aresponses: ResponsesMockServer) -> None:
     async with aiohttp.ClientSession():
         rivian = Rivian(csrf_token="token", app_session_token="token")
         await rivian.authenticate("username", "password")
-        assert rivian._otp_needed
+        assert rivian.otp_needed
         assert rivian._otp_token == "token"
+        assert rivian.otp_target_channel == MfaChannel(
+            "email_id", "email", True, "j***@example.com"
+        )
+        # A channel type this client doesn't know is still offered
+        assert [
+            (c.mfa_id, c.type, c.default, c.destination) for c in rivian.otp_channels
+        ] == [
+            ("email_id", "email", True, "j***@example.com"),
+            ("phone_id", "phone", False, "***-***-1234"),
+            ("app_id", "authenticator", False, "Phone app"),
+        ]
 
         await rivian.validate_otp("username", "code")
-        assert rivian._access_token == "token"
-        assert rivian._refresh_token == "token"
-        assert rivian._user_session_token == "token"
+        assert rivian.user_session_token == "token"
+        assert not rivian.otp_needed
+        assert not rivian.otp_channels
         await rivian.close()
 
 
@@ -147,6 +161,182 @@ async def test_authentication_with_expired_otp(aresponses: ResponsesMockServer) 
         with pytest.raises(RivianInvalidOTP):
             await rivian.validate_otp("username", "expired_code")
         await rivian.close()
+
+
+def capture_auth_requests(
+    aresponses: ResponsesMockServer, *responses: dict[str, Any]
+) -> list[tuple[dict[str, str], dict[str, Any]]]:
+    """Queue gateway responses and collect each request's headers and body."""
+    requests: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    def add(response: dict[str, Any]) -> None:
+        async def handler(request: aiohttp.web.Request) -> aiohttp.web.Response:
+            requests.append((dict(request.headers), await request.json()))
+            return aresponses.Response(
+                text=json.dumps(response), content_type="application/json"
+            )
+
+        aresponses.add(
+            "rivian.com", "/api/gql/gateway/graphql", "POST", response=handler
+        )
+
+    for response in responses:
+        add(response)
+    return requests
+
+
+async def test_login_asks_only_for_the_session(aresponses: ResponsesMockServer) -> None:
+    """Test that login asks for the session token and the MFA channels, nothing more."""
+    requests = capture_auth_requests(aresponses, AUTHENTICATION_RESPONSE)
+    async with Rivian(csrf_token="csrf", app_session_token="app") as rivian:
+        await rivian.authenticate("username", "password")
+    headers, body = requests[0]
+    assert "accessToken" not in body["query"]
+    assert "refreshToken" not in body["query"]
+    assert "userSessionToken" in body["query"]
+    assert "channels" in body["query"]
+    assert headers["Csrf-Token"] == "csrf"
+    assert headers["A-Sess"] == "app"
+    assert "U-Sess" not in headers
+
+
+async def test_login_without_csrf(aresponses: ResponsesMockServer) -> None:
+    """Test signing in when Rivian no longer issues CSRF tokens."""
+    requests = capture_auth_requests(
+        aresponses,
+        error_response("GRAPHQL_VALIDATION_FAILED"),
+        AUTHENTICATION_RESPONSE,
+        USER_INFORMATION_RESPONSE,
+    )
+    async with Rivian(csrf_token="old", app_session_token="old") as rivian:
+        await rivian.create_csrf_token()
+        assert rivian._csrf_token == rivian._app_session_token == ""
+        await rivian.authenticate("username", "password")
+        await rivian.get_user_information()
+    for headers, _ in requests[1:]:
+        assert "Csrf-Token" not in headers
+        assert "A-Sess" not in headers
+    assert requests[2][0]["U-Sess"] == "valid_user_session_token"
+
+
+async def test_csrf_token_other_errors_still_raise(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Test that only a missing operation lets a CSRF token be skipped."""
+    aresponses.add(
+        "rivian.com",
+        "/api/gql/gateway/graphql",
+        "POST",
+        response=error_response("INTERNAL_SERVER_ERROR"),
+    )
+    async with Rivian() as rivian:
+        with pytest.raises(RivianApiException):
+            await rivian.create_csrf_token()
+
+
+async def test_validate_otp_falls_back_to_v2(aresponses: ResponsesMockServer) -> None:
+    """Test that loginWithOTPV2 is used once Rivian no longer has loginWithOTP."""
+    requests = capture_auth_requests(
+        aresponses,
+        error_response("GRAPHQL_VALIDATION_FAILED"),
+        AUTHENTICATION_OTP_V2_RESPONSE,
+    )
+    async with Rivian() as rivian:
+        rivian._otp_needed = True
+        rivian._otp_token = "otp_token"
+        await rivian.validate_otp("username", "123456")
+        assert rivian.user_session_token == "v2_token"
+        assert not rivian.otp_needed
+    assert "loginWithOTP(" in requests[0][1]["query"]
+    assert "loginWithOTPV2(" in requests[1][1]["query"]
+    assert requests[1][1]["variables"] == {
+        "email": "username",
+        "otpCode": "123456",
+        "otpToken": "otp_token",
+    }
+
+
+async def test_validate_otp_does_not_reuse_a_refused_code(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Test that a code the server refused isn't sent again to the other login."""
+    requests = capture_auth_requests(
+        aresponses, error_response("BAD_USER_INPUT", "INVALID_OTP")
+    )
+    async with Rivian() as rivian:
+        rivian._otp_token = "otp_token"
+        with pytest.raises(RivianInvalidOTP):
+            await rivian.validate_otp("username", "000000")
+    assert len(requests) == 1
+
+
+async def test_validate_otp_neither_login(aresponses: ResponsesMockServer) -> None:
+    """Test the error when Rivian has neither login."""
+    capture_auth_requests(
+        aresponses,
+        error_response("GRAPHQL_VALIDATION_FAILED"),
+        error_response("GRAPHQL_VALIDATION_FAILED"),
+    )
+    async with Rivian() as rivian:
+        rivian._otp_token = "otp_token"
+        with pytest.raises(RivianSchemaError):
+            await rivian.validate_otp("username", "123456")
+
+
+async def test_login_without_session(aresponses: ResponsesMockServer) -> None:
+    """Test that a login response without a session token is an error."""
+    capture_auth_requests(
+        aresponses, {"data": {"login": {"__typename": "MobileLoginResponse"}}}
+    )
+    async with Rivian() as rivian:
+        with pytest.raises(RivianApiException, match="user session"):
+            await rivian.authenticate("username", "password")
+        assert rivian.user_session_token == ""
+
+
+async def test_resend_otp(aresponses: ResponsesMockServer) -> None:
+    """Test sending the code again, to a chosen channel."""
+    requests = capture_auth_requests(
+        aresponses,
+        OTP_TOKEN_RESPONSE,
+        RESEND_OTP_RESPONSE,
+        {"data": {"resendOTPCode": {"success": False, "otpToken": None}}},
+    )
+    async with Rivian() as rivian:
+        with pytest.raises(RivianBadRequestError):
+            await rivian.resend_otp()
+        await rivian.authenticate("username", "password")
+        await rivian.resend_otp("phone_id")
+        assert rivian._otp_token == "new_otp_token"
+        assert rivian.otp_target_channel is not None
+        assert rivian.otp_target_channel.mfa_id == "phone_id"
+        with pytest.raises(RivianApiException, match="new code"):
+            await rivian.resend_otp()
+    assert requests[1][1]["variables"] == {"otpToken": "token", "mfaId": "phone_id"}
+    assert requests[2][1]["variables"] == {"otpToken": "new_otp_token", "mfaId": None}
+
+
+async def test_client_rejected(aresponses: ResponsesMockServer) -> None:
+    """Test the error when Rivian refuses this client, as for a missing reCAPTCHA."""
+    capture_auth_requests(aresponses, error_response("NOT_FOUND", "INVALID_CLIENT"))
+    async with Rivian() as rivian:
+        with pytest.raises(RivianClientRejectedError):
+            await rivian.authenticate("username", "password")
+
+
+async def test_non_json_response(aresponses: ResponsesMockServer) -> None:
+    """Test that a response that isn't JSON, as from a firewall, is an API error."""
+    aresponses.add(
+        "rivian.com",
+        "/api/gql/gateway/graphql",
+        "POST",
+        response=aresponses.Response(
+            status=403, text="<html>Forbidden</html>", content_type="text/html"
+        ),
+    )
+    async with Rivian() as rivian:
+        with pytest.raises(RivianApiException, match="HTTP 403"):
+            await rivian.create_csrf_token()
 
 
 async def test_get_user_information(aresponses: ResponsesMockServer) -> None:
