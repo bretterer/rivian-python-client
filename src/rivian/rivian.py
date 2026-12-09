@@ -8,6 +8,7 @@ import socket
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import date
 from typing import Any, Self
 
@@ -24,10 +25,12 @@ from .exceptions import (
     RivianApiException,
     RivianApiRateLimitError,
     RivianBadRequestError,
+    RivianClientRejectedError,
     RivianDataError,
     RivianInvalidCredentials,
     RivianInvalidOTP,
     RivianPhoneLimitReachedError,
+    RivianSchemaError,
     RivianTemporarilyLockedError,
     RivianUnauthenticated,
 )
@@ -106,6 +109,8 @@ ERROR_CODE_CLASS_MAP: dict[str, type[RivianApiException]] = {
     "BAD_CURRENT_PASSWORD": RivianInvalidCredentials,
     "BAD_REQUEST_ERROR": RivianBadRequestError,
     "DATA_ERROR": RivianDataError,
+    # The query names an operation or field the server doesn't have
+    "GRAPHQL_VALIDATION_FAILED": RivianSchemaError,
     "INTERNAL_SERVER_ERROR": RivianApiException,
     "RATE_LIMIT": RivianApiRateLimitError,
     "SESSION_MANAGER_ERROR": RivianTemporarilyLockedError,
@@ -126,6 +131,63 @@ def _command_id(command_id: str | None = None) -> str:
         return str(uuid.UUID(str(command_id)))
     except ValueError as err:
         raise RivianBadRequestError("A command id must be a UUID") from err
+
+
+_MFA_CHANNEL_FIELDS = (
+    "{ __typename "
+    "... on MfaEmailChannel { mfaId default email } "
+    "... on MfaPhoneChannel { mfaId default phone } "
+    "... on MfaAuthenticatorChannel { mfaId nickname authenticatorType default } }"
+)
+# Only the session token is asked for: the newer Rivian apps no longer ask for
+# accessToken or refreshToken, and nothing here used them
+LOGIN_MUTATION = (
+    "mutation Login($email: String!, $password: String!) { "
+    "login(email: $email, password: $password) { __typename "
+    "... on MobileLoginResponse { userSessionToken } "
+    "... on MobileMFALoginResponse { otpToken "
+    f"targetChannel {_MFA_CHANNEL_FIELDS} channels {_MFA_CHANNEL_FIELDS} }} }} }}"
+)
+# Tried in order; the newer Rivian apps use loginWithOTPV2
+OTP_LOGIN_FIELDS = ("loginWithOTP", "loginWithOTPV2")
+OTP_LOGIN_MUTATION = (
+    "mutation LoginWithOTP($email: String!, $otpCode: String!, $otpToken: String!) { "
+    "{field}(email: $email, otpCode: $otpCode, otpToken: $otpToken) { __typename "
+    "... on MobileLoginResponse { userSessionToken } } }"
+)
+RESEND_OTP_MUTATION = (
+    "mutation ResendOTPCode($otpToken: String!, $mfaId: String) { "
+    "resendOTPCode(otpToken: $otpToken, mfaId: $mfaId) { success otpToken } }"
+)
+_MFA_CHANNEL_TYPES = {
+    "MfaEmailChannel": "email",
+    "MfaPhoneChannel": "phone",
+    "MfaAuthenticatorChannel": "authenticator",
+}
+
+
+@dataclass(frozen=True)
+class MfaChannel:
+    """Somewhere Rivian can send a one-time login code."""
+
+    mfa_id: str
+    # email, phone or authenticator
+    type: str
+    default: bool
+    # The (masked) email address or phone number, or an authenticator's nickname
+    destination: str | None
+
+    @classmethod
+    def from_data(cls, data: dict[str, Any] | None) -> MfaChannel | None:
+        """Make a channel from a login response's, or None if it isn't one."""
+        if not data or not (mfa_id := data.get("mfaId")):
+            return None
+        return cls(
+            mfa_id=mfa_id,
+            type=_MFA_CHANNEL_TYPES.get(data.get("__typename", ""), "unknown"),
+            default=bool(data.get("default")),
+            destination=data.get("email") or data.get("phone") or data.get("nickname"),
+        )
 
 
 class Rivian:
@@ -155,6 +217,8 @@ class Rivian:
 
         self._otp_needed = False
         self._otp_token = ""
+        self._otp_channels: list[MfaChannel] = []
+        self._otp_target_channel: MfaChannel | None = None
 
         # Held while connecting, so subscribes started together, or while a closing
         # connection is replaced, share one connection
@@ -190,8 +254,49 @@ class Rivian:
         """
         return self._ws_monitor.unauthenticated if self._ws_monitor else False
 
+    @property
+    def otp_needed(self) -> bool:
+        """Whether the last `authenticate` needs a one-time code to finish."""
+        return self._otp_needed
+
+    @property
+    def otp_channels(self) -> list[MfaChannel]:
+        """Where Rivian can send the one-time code, after `authenticate` asks for one."""
+        return list(self._otp_channels)
+
+    @property
+    def otp_target_channel(self) -> MfaChannel | None:
+        """Where Rivian sent the one-time code, if it said."""
+        return self._otp_target_channel
+
+    @property
+    def user_session_token(self) -> str:
+        """The signed-in session's token, once `authenticate` or `validate_otp` succeeds."""
+        return self._user_session_token
+
+    def _headers(
+        self, *, csrf: bool = True, user_session: bool = True
+    ) -> dict[str, str]:
+        """Headers for a gateway request, leaving out any token this client lacks.
+
+        The CSRF token and app session are only sent when this client has them, so
+        requests still go out if Rivian stops issuing them.
+        """
+        headers = dict(BASE_HEADERS)
+        if csrf and self._csrf_token:
+            headers["Csrf-Token"] = self._csrf_token
+        if self._app_session_token:
+            headers["A-Sess"] = self._app_session_token
+        if user_session and self._user_session_token:
+            headers["U-Sess"] = self._user_session_token
+        return headers
+
     async def create_csrf_token(self) -> None:
-        """Create cross-site-request-forgery (csrf) token."""
+        """Create cross-site-request-forgery (csrf) token.
+
+        If Rivian no longer has the operation, carries on without one: the newer
+        Rivian apps sign in with only a user session.
+        """
         url = GRAPHQL_GATEWAY
 
         headers = {**BASE_HEADERS}
@@ -202,27 +307,45 @@ class Rivian:
             "variables": None,
         }
 
-        response = await self.__graphql_query(headers, url, graphql_json)
+        try:
+            response = await self.__graphql_query(headers, url, graphql_json)
+        except RivianSchemaError:
+            _LOGGER.info("Rivian no longer issues CSRF tokens; continuing without one")
+            self._csrf_token = ""
+            self._app_session_token = ""
+            return
 
         response_json = await response.json()
 
-        csrf_data = response_json["data"]["createCsrfToken"]
-        self._csrf_token = csrf_data["csrfToken"]
-        self._app_session_token = csrf_data["appSessionToken"]
+        csrf_data = (response_json.get("data") or {}).get("createCsrfToken") or {}
+        self._csrf_token = csrf_data.get("csrfToken") or ""
+        self._app_session_token = csrf_data.get("appSessionToken") or ""
+
+    def _set_user_session(self, login_data: dict[str, Any] | None) -> None:
+        """Keep the session token from a successful login response."""
+        if not (token := (login_data or {}).get("userSessionToken")):
+            raise RivianApiException(
+                "Rivian's login response didn't include a user session", login_data
+            )
+        self._user_session_token = token
+        self._otp_needed = False
+        self._otp_token = ""
+        self._otp_channels = []
+        self._otp_target_channel = None
 
     async def authenticate(self, username: str, password: str) -> None:
-        """Authenticate against the Rivian GraphQL API with Username and Password"""
+        """Authenticate against the Rivian GraphQL API with Username and Password.
+
+        When the account uses two-factor authentication, `otp_needed` is then True,
+        `otp_channels` says where a code can be sent, and `validate_otp` finishes.
+        """
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "Apollographql-Client-Name": APOLLO_CLIENT_NAME,
-        }
+        headers = self._headers(user_session=False)
 
         graphql_json = {
             "operationName": "Login",
-            "query": "mutation Login($email: String!, $password: String!) {\n  login(email: $email, password: $password) {\n    __typename\n    ... on MobileLoginResponse {\n      __typename\n      accessToken\n      refreshToken\n      userSessionToken\n    }\n    ... on MobileMFALoginResponse {\n      __typename\n      otpToken\n    }\n  }\n}",
+            "query": LOGIN_MUTATION,
             "variables": {"email": username, "password": password},
         }
 
@@ -230,15 +353,21 @@ class Rivian:
 
         response_json = await response.json()
 
-        login_data = response_json["data"]["login"]
+        login_data = (response_json.get("data") or {}).get("login") or {}
 
         if "otpToken" in login_data:
             self._otp_needed = True
             self._otp_token = login_data["otpToken"]
+            self._otp_channels = [
+                channel
+                for data in login_data.get("channels") or []
+                if (channel := MfaChannel.from_data(data))
+            ]
+            self._otp_target_channel = MfaChannel.from_data(
+                login_data.get("targetChannel")
+            )
         else:
-            self._access_token = login_data["accessToken"]
-            self._refresh_token = login_data["refreshToken"]
-            self._user_session_token = login_data["userSessionToken"]
+            self._set_user_session(login_data)
 
     async def authenticate_graphql(
         self, username: str, password: str
@@ -251,34 +380,74 @@ class Rivian:
         return await self.authenticate(username=username, password=password)
 
     async def validate_otp(self, username: str, otp_code: str) -> None:
-        """Validates OTP against the Rivian GraphQL API with Username, OTP Code, and OTP Token"""
+        """Validates OTP against the Rivian GraphQL API with Username, OTP Code, and OTP Token.
+
+        Uses `loginWithOTP`, and `loginWithOTPV2` (the newer Rivian apps') if Rivian
+        no longer has the first. Either is only tried once the server has refused
+        the query outright, so a code is never used twice.
+        """
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "Apollographql-Client-Name": APOLLO_CLIENT_NAME,
-        }
-
-        graphql_json = {
-            "operationName": "LoginWithOTP",
-            "query": "mutation LoginWithOTP($email: String!, $otpCode: String!, $otpToken: String!) {\n  loginWithOTP(email: $email, otpCode: $otpCode, otpToken: $otpToken) {\n    __typename\n    ... on MobileLoginResponse {\n      __typename\n      accessToken\n      refreshToken\n      userSessionToken\n    }\n  }\n}",
-            "variables": {
-                "email": username,
-                "otpCode": otp_code,
-                "otpToken": self._otp_token,
-            },
-        }
-
-        response = await self.__graphql_query(headers, url, graphql_json)
+        for field in OTP_LOGIN_FIELDS:
+            graphql_json = {
+                "operationName": "LoginWithOTP",
+                "query": OTP_LOGIN_MUTATION.replace("{field}", field),
+                "variables": {
+                    "email": username,
+                    "otpCode": otp_code,
+                    "otpToken": self._otp_token,
+                },
+            }
+            try:
+                response = await self.__graphql_query(
+                    self._headers(user_session=False), url, graphql_json
+                )
+            except RivianSchemaError:
+                if field == OTP_LOGIN_FIELDS[-1]:
+                    raise
+                _LOGGER.debug("Rivian has no %s; trying the next login", field)
+                continue
+            break
 
         response_json = await response.json()
 
-        login_data = response_json["data"]["loginWithOTP"]
+        self._set_user_session((response_json.get("data") or {}).get(field))
 
-        self._access_token = login_data["accessToken"]
-        self._refresh_token = login_data["refreshToken"]
-        self._user_session_token = login_data["userSessionToken"]
+    async def resend_otp(self, mfa_id: str | None = None) -> None:
+        """Send the one-time code again, to the channel with `mfa_id` if given.
+
+        `mfa_id` is from `otp_channels`; without one, Rivian picks the channel.
+        """
+        if not (otp_token := self._otp_token):
+            raise RivianBadRequestError("No login is waiting for a one-time code")
+
+        graphql_json = {
+            "operationName": "ResendOTPCode",
+            "query": RESEND_OTP_MUTATION,
+            "variables": {"otpToken": otp_token, "mfaId": mfa_id},
+        }
+
+        response = await self.__graphql_query(
+            self._headers(user_session=False), GRAPHQL_GATEWAY, graphql_json
+        )
+
+        response_json = await response.json()
+
+        if self._otp_token != otp_token:
+            # A newer login started meanwhile; its code challenge replaces this one
+            _LOGGER.debug("Ignoring a resent code for an older login")
+            return
+
+        data = (response_json.get("data") or {}).get("resendOTPCode") or {}
+        if not data.get("success"):
+            raise RivianApiException("Rivian didn't send a new code", response_json)
+        if new_token := data.get("otpToken"):
+            self._otp_token = new_token
+        if mfa_id:
+            self._otp_target_channel = next(
+                (c for c in self._otp_channels if c.mfa_id == mfa_id),
+                self._otp_target_channel,
+            )
 
     async def validate_otp_graphql(
         self, username: str, otpCode: str
@@ -293,11 +462,7 @@ class Rivian:
     async def disenroll_phone(self, identity_id: str) -> bool:
         """Disenroll a phone."""
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "DisenrollPhone",
             "variables": {"attrs": {"enrollmentId": identity_id}},
@@ -326,11 +491,7 @@ class Rivian:
         which can be done via `ble.pair_phone`.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "EnrollPhone",
             "variables": {
@@ -354,10 +515,7 @@ class Rivian:
     async def get_drivers_and_keys(self, vehicle_id: str) -> ClientResponse:
         """Get drivers and keys."""
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
 
         graphql_json = {
             "operationName": "DriversAndKeys",
@@ -373,10 +531,7 @@ class Rivian:
         """Get user information."""
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
 
         vehicles_fragment = "vehicles { id vin name vas { __typename vasVehicleId vehiclePublicKey } roles state createdAt updatedAt vehicle { __typename id vin modelYear make model expectedBuildDate plannedBuildDate expectedGeneralAssemblyStartDate actualGeneralAssemblyDate vehicleState { supportedFeatures { __typename name status } } } }"
         phones_fragment = "enrolledPhones { __typename vas { __typename vasPhoneId publicKey } enrolled { __typename deviceType deviceName vehicleId identityId shortName } }"
@@ -394,11 +549,7 @@ class Rivian:
         """Get registered wallboxes."""
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
 
         graphql_json = {
             "operationName": "getRegisteredWallboxes",
@@ -412,10 +563,7 @@ class Rivian:
         """Get vehicle command state."""
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
 
         graphql_query = "query getVehicleCommand($id: String!) { getVehicleCommand(id: $id) { __typename id command createdAt state responseCode statusCode } }"
 
@@ -444,10 +592,7 @@ class Rivian:
         """
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
 
         graphql_query = "query getVehicleImages( $extension: String $resolution: String $versionForVehicle: String $versionForPreOrder: String ) { getVehicleOrderMobileImages( resolution: $resolution extension: $extension version: $versionForPreOrder ) { ...image } getVehicleMobileImages( resolution: $resolution extension: $extension version: $versionForVehicle ) { ...image } } fragment image on VehicleMobileImage { orderId vehicleId url extension resolution size design placement overlays { url overlay zIndex } }"
 
@@ -482,10 +627,7 @@ class Rivian:
 
         url = GRAPHQL_GATEWAY
 
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
 
         graphql_query = "query GetVehicleState($vehicleID: String!) {\n  vehicleState(id: $vehicleID) "
         graphql_query += self._build_vehicle_state_fragment(
@@ -504,10 +646,7 @@ class Rivian:
     async def get_charging_schedules(self, vehicle_id: str) -> ClientResponse:
         """Get charging schedules for a vehicle."""
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
         graphql_json = {
             "operationName": "getVehicleChargingSchedules",
             "query": "query getVehicleChargingSchedules($vehicleId: String!) {\n  getVehicle(id: $vehicleId) {\n    chargingSchedules {\n      weekDays\n      startTime\n      duration\n      location {\n        latitude\n        longitude\n      }\n      amperage\n      enabled\n    }\n  }\n}",
@@ -520,11 +659,7 @@ class Rivian:
     ) -> ClientResponse:
         """Set charging schedules for a vehicle."""
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "setChargingSchedules",
             "query": "mutation setChargingSchedules($vehicleId: String!, $chargingSchedules: [InputChargingSchedule!]!) {\n  setChargingSchedules(vehicleId: $vehicleId, chargingSchedules: $chargingSchedules) {\n    __typename\n    success\n  }\n}",
@@ -568,11 +703,7 @@ class Rivian:
         `startsAtMin` is the departure time in minutes after midnight, local to the vehicle.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "CreateDepartureSchedule",
             "query": "mutation CreateDepartureSchedule($vehicleId: String!, $schedule: InputDepartureSchedule!) { createDepartureSchedule(vehicleId: $vehicleId, schedule: $schedule) { __typename success } }",
@@ -588,11 +719,7 @@ class Rivian:
         See `create_departure_schedule` for the format of `schedule`.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "UpdateDepartureSchedule",
             "query": "mutation UpdateDepartureSchedule($vehicleId: String!, $scheduleId: String!, $schedule: InputDepartureSchedule!) { updateDepartureSchedule(vehicleId: $vehicleId, scheduleId: $scheduleId, schedule: $schedule) { __typename success } }",
@@ -612,11 +739,7 @@ class Rivian:
         This also stops preconditioning that the schedule has already started.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "DeleteDepartureSchedule",
             "query": "mutation DeleteDepartureSchedule($vehicleId: String!, $scheduleId: String!) { deleteDepartureSchedule(vehicleId: $vehicleId, scheduleId: $scheduleId) { __typename success } }",
@@ -633,11 +756,7 @@ class Rivian:
         the vehicle. It is added to the schedule's `skippedOn` list.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "SkipNextScheduledDeparture",
             "query": "mutation SkipNextScheduledDeparture($vehicleId: String!, $scheduleId: String!, $skipDate: String!) { skipNextScheduledDeparture(vehicleId: $vehicleId, scheduleId: $scheduleId, skipDate: $skipDate) { __typename success } }",
@@ -660,11 +779,7 @@ class Rivian:
         started, which keeps running until the departure time.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "DepartNow",
             "query": "mutation DepartNow($vehicleId: String!, $scheduleId: String!, $skipDate: String!) { departNow(vehicleId: $vehicleId, scheduleId: $scheduleId, skipDate: $skipDate) { __typename success } }",
@@ -687,11 +802,7 @@ class Rivian:
         nothing was found.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "places",
             "query": "query places($params: PlacesQueryParams!) { places(params: $params) { results { id name location { formattedAddress coordinate { latitude longitude } navCoordinate { latitude longitude } } driveDetails { driveDistance driveDuration } } } }",
@@ -716,11 +827,7 @@ class Rivian:
         Raises `RivianApiException` if the request fails.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "places",
             "query": "query places($params: PlacesQueryParams!) { places(params: $params) { queryPredictions { query } } }",
@@ -757,11 +864,7 @@ class Rivian:
         accepted.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "parseAndShareLocationToVehicle",
             "query": "mutation parseAndShareLocationToVehicle($str: String!, $vehicleId: String!, $requiresWakeup: Boolean) { parseAndShareLocationToVehicle(str: $str, vehicleId: $vehicleId, requiresWakeup: $requiresWakeup) { __typename publishResponse { __typename result } } }",
@@ -792,11 +895,7 @@ class Rivian:
         if not 0 <= min_arrival_soc <= 100:
             raise RivianBadRequestError("Minimum arrival charge must be 0 to 100")
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         waypoints: list[dict[str, Any]] = [
             {
                 "address": {
@@ -846,11 +945,7 @@ class Rivian:
         `user_id` is the signed-in user's id from `get_user_information`.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "SendUpdatedTrip",
             "query": "mutation SendUpdatedTrip($payload: String!, $meta: ParallaxMetaInput!) { sendParallaxPayload(payload: $payload, meta: $meta) { success } }",
@@ -955,10 +1050,7 @@ class Rivian:
     async def get_vehicle_ota_update_details(self, vehicle_id: str) -> ClientResponse:
         """Get vehicle OTA update details."""
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers(csrf=False)
 
         graphql_query = "query getOTAUpdateDetails($vehicleId:String!){getVehicle(id:$vehicleId){availableOTAUpdateDetails{url version locale}currentOTAUpdateDetails{url version locale}}}"
 
@@ -1020,11 +1112,7 @@ class Rivian:
         )
 
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "sendVehicleCommand",
             "variables": {
@@ -1083,11 +1171,7 @@ class Rivian:
             )
         command_id = _command_id(command_id)
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "SendRemoteCommand",
             "variables": {
@@ -1134,11 +1218,7 @@ class Rivian:
         Unlike `send_vehicle_command`, this does not need an enrolled phone.
         """
         url = GRAPHQL_GATEWAY
-        headers = BASE_HEADERS | {
-            "Csrf-Token": self._csrf_token,
-            "A-Sess": self._app_session_token,
-            "U-Sess": self._user_session_token,
-        }
+        headers = self._headers()
         graphql_json = {
             "operationName": "SendVehicleOperation",
             "query": "mutation SendVehicleOperation($vehicleId: String!, $payload: String!) { sendVehicleOperation(vehicleId: $vehicleId, payload: $payload) { __typename ... on SendVehicleOperationSuccess { success } } }",
@@ -1432,18 +1512,22 @@ class Rivian:
             response_json = await response.json()
         except (aiohttp.ContentTypeError, ValueError) as exception:
             raise RivianApiException(
-                "Rivian sent a response that isn't JSON.", response.status
+                f"Rivian sent a response that isn't JSON (HTTP {response.status})",
+                response.status,
             ) from exception
         if not isinstance(response_json, dict):
             raise RivianApiException(
-                "Rivian sent an unexpected graphql response.",
-                response.status,
-                response_json,
+                "Rivian sent an unexpected response", response.status, response_json
             )
         if errors := response_json.get("errors"):
             for error in errors:
                 if extensions := error.get("extensions"):
                     code = extensions.get("code")
+                    if (code, extensions.get("reason")) == (
+                        "NOT_FOUND",
+                        "INVALID_CLIENT",
+                    ):
+                        raise RivianClientRejectedError(response.status, response_json)
                     if (code, extensions.get("reason")) in (
                         ("BAD_USER_INPUT", "INVALID_OTP"),
                         ("UNAUTHENTICATED", "OTP_TOKEN_EXPIRED"),
