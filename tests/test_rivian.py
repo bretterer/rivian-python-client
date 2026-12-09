@@ -824,6 +824,17 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
         assert len(requests) == 4
 
 
+async def test_plan_trip_without_csrf(aresponses: ResponsesMockServer) -> None:
+    """Test that planning a trip leaves out the tokens a client doesn't have."""
+    requests = capture_auth_requests(aresponses, PLAN_TRIP_RESPONSE)
+    async with Rivian(user_session_token="token") as rivian:
+        await rivian.plan_trip("vehicle_id", (34.421, -119.698), [(37.775, -122.419)])
+    headers, _ = requests[0]
+    assert "Csrf-Token" not in headers
+    assert "A-Sess" not in headers
+    assert headers["U-Sess"] == "token"
+
+
 async def test_start_gear_guard_live_stream(aresponses: ResponsesMockServer) -> None:
     """Test starting a Gear Guard live stream."""
     requests = capture_requests(
