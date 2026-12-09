@@ -545,6 +545,7 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
             origin,
             stops,
             starting_range_meters=150000,
+            min_charger_arrival_soc=30.5,
             drive_mode="DISTANCE",
             trailer_profile="TRAILER_1",
             has_adapter=False,
@@ -555,6 +556,7 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
         assert planned == plan
         assert requests[2]["variables"] == base | {
             "startingRangeMeters": 150000,
+            "chargerArrivalSocPercent": 30.5,
             "driveMode": "DISTANCE",
             "trailerProfile": "TRAILER_1",
             "hasAdapter": False,
@@ -575,25 +577,34 @@ async def test_plan_trip(aresponses: ResponsesMockServer) -> None:
         for name in requests[2]["variables"]:
             assert f"${name}:" in query
             assert f"{name}: ${name}" in query
-        assert "requestWaypointsIndex" in query
+        assert "$chargerArrivalSocPercent: Float" in query
+        assert "waypoints { waypointType isSystemAdded requestWaypointsIndex" in query
         assert "socBelowLimitAtDestination" in query
 
         # one route flag, even False, sends all three, as the planner refuses fewer;
-        # no networks are no preference
+        # no networks are no preference; a charger arrival charge of 0 is sent
         await rivian.plan_trip(
-            "vehicle_id", origin, stops, avoid_tolls=False, network_preferences={}
+            "vehicle_id",
+            origin,
+            stops,
+            avoid_tolls=False,
+            network_preferences={},
+            min_charger_arrival_soc=0,
         )
         assert requests[3]["variables"] == base | {
+            "chargerArrivalSocPercent": 0,
             "routePreferences": {
                 "avoidTolls": False,
                 "avoidFerries": False,
                 "avoidHighways": False,
-            }
+            },
         }
 
         for bad in (
             {"stops": []},
             {"min_arrival_soc": 101},
+            {"min_charger_arrival_soc": 101},
+            {"min_charger_arrival_soc": -1},
             # a time without a zone would be read as this machine's
             {"departure_time": datetime(2026, 12, 9, 17)},
         ):

@@ -693,6 +693,7 @@ PLAN_TRIP_RESPONSE = {
                     "waypoints": [
                         {
                             "waypointType": "OTHER",
+                            "isSystemAdded": False,
                             "requestWaypointsIndex": None,
                             "latitude": 34.420815,
                             "longitude": -119.698169,
@@ -705,6 +706,7 @@ PLAN_TRIP_RESPONSE = {
                         },
                         {
                             "waypointType": "DC_CHARGE_STATION",
+                            "isSystemAdded": True,
                             "requestWaypointsIndex": None,
                             "latitude": 35.135562896728516,
                             "longitude": -120.62577056884766,
@@ -723,6 +725,7 @@ PLAN_TRIP_RESPONSE = {
                         },
                         {
                             "waypointType": "OTHER",
+                            "isSystemAdded": False,
                             "requestWaypointsIndex": None,
                             "latitude": 37.7749,
                             "longitude": -122.4194,

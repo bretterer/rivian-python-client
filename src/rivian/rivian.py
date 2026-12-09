@@ -772,6 +772,7 @@ class Rivian:
         starting_soc: float | None = None,
         *,
         starting_range_meters: float | None = None,
+        min_charger_arrival_soc: float | None = None,
         drive_mode: str | None = None,
         trailer_profile: str | None = None,
         has_adapter: bool | None = None,
@@ -792,6 +793,10 @@ class Rivian:
 
         - `starting_range_meters`: the range to leave with. In testing it didn't
           change a plan.
+        - `min_charger_arrival_soc`: the planner's `chargerArrivalSocPercent`, the
+          least charge, in percent, to reach each charging stop with. In testing 10
+          planned the same as leaving it out, and 0 let a stop be reached nearly
+          empty.
         - `drive_mode`: "EVERYDAY", "DISTANCE", "SPORT", "WINTER", "OFF_ROAD_AUTO",
           "OFF_ROAD_SAND", "OFF_ROAD_ROCKS", "OFF_ROAD_SPORT_AUTO" or
           "OFF_ROAD_SPORT_DRIFT".
@@ -811,17 +816,25 @@ class Rivian:
         `CHARGING_NETWORK_IDS` at 1.
 
         Returns the planner's answer: its `status` and its `plans`, so far one, or
-        none when there is no route. The status is "OK", "NO_ROUTE_FOUND" or, for a
-        plan that reaches a stop with less charge than the planner aims for,
-        "FAILED_TO_ARRIVE_ABOVE_TARGET". A plan's `summary` has the drive, charging
+        none when there is no route. The status is "OK", "NO_ROUTE_FOUND" or
+        "FAILED_TO_ARRIVE_ABOVE_TARGET", which in testing came with a plan that
+        reaches a charging stop below `min_charger_arrival_soc`, or below the
+        planner's own aim without one. A plan's `summary` has the drive, charging
         and total time in seconds, the distance in meters and the charge on arrival.
-        Its `waypoints` are the origin, the stops and the added charging stops, each
-        of those with its `charger`. Drive times don't account for traffic.
+        Its `waypoints` are the origin, the stops and the charging stops the planner
+        added. Those have a `charger`, and `isSystemAdded` true where the others
+        have it false. Drive times don't account for traffic.
         """
         if not stops:
             raise RivianBadRequestError("A trip needs at least one stop")
         if not 0 <= min_arrival_soc <= 100:
             raise RivianBadRequestError("Minimum arrival charge must be 0 to 100")
+        if (
+            min_charger_arrival_soc is not None
+            and not 0 <= min_charger_arrival_soc <= 100
+        ):
+            # the planner ignores one outside the range
+            raise RivianBadRequestError("Charger arrival charge must be 0 to 100")
         if departure_time is not None and departure_time.tzinfo is None:
             raise RivianBadRequestError("Departure time needs a time zone")
         url = GRAPHQL_GATEWAY
@@ -841,6 +854,7 @@ class Rivian:
         variables |= {
             "startingSoc": starting_soc,
             "startingRangeMeters": starting_range_meters,
+            "chargerArrivalSocPercent": min_charger_arrival_soc,
             "driveMode": drive_mode,
             "trailerProfile": trailer_profile,
             "hasAdapter": has_adapter,
@@ -867,7 +881,7 @@ class Rivian:
         }
         graphql_json = {
             "operationName": "planTripWithMultiStopV2",
-            "query": "query planTripWithMultiStopV2($waypoints: [RequestWaypointInput!]!, $vehicle: String!, $startingSoc: Float, $startingRangeMeters: Float, $targetArrivalSocPercent: Float, $driveMode: DriveMode, $networkPreferences: [NetworkPreference!], $trailerProfile: TripPlanTrailerProfile, $hasAdapter: Boolean, $routePreferences: RoutePreferences, $departureTime: UnixTimestamp) { planTrip2(waypoints: $waypoints, vehicle: $vehicle, startingSoc: $startingSoc, startingRangeMeters: $startingRangeMeters, targetArrivalSocPercent: $targetArrivalSocPercent, driveMode: $driveMode, networkPreferences: $networkPreferences, trailerProfile: $trailerProfile, hasAdapter: $hasAdapter, routePreferences: $routePreferences, departureTime: $departureTime) { plans { driveLegs { distanceMeters durationSeconds energyConsumptionKwh } waypoints { waypointType requestWaypointsIndex latitude longitude charger { entityId name maxPowerKw chargeDurationSeconds adapterRequired } arrivalSOCPercent departureSOCPercent arrivalTimeUTC departureTimeUTC distanceFromOriginMeters } summary { destinationReachable socBelowLimitAtDestination totalChargeDurationSeconds totalDriveDurationSeconds totalDriveDistanceMeters totalTripDurationSeconds arrivalSOCPercent arrivalRangeMeters } } status } }",
+            "query": "query planTripWithMultiStopV2($waypoints: [RequestWaypointInput!]!, $vehicle: String!, $startingSoc: Float, $startingRangeMeters: Float, $targetArrivalSocPercent: Float, $chargerArrivalSocPercent: Float, $driveMode: DriveMode, $networkPreferences: [NetworkPreference!], $trailerProfile: TripPlanTrailerProfile, $hasAdapter: Boolean, $routePreferences: RoutePreferences, $departureTime: UnixTimestamp) { planTrip2(waypoints: $waypoints, vehicle: $vehicle, startingSoc: $startingSoc, startingRangeMeters: $startingRangeMeters, targetArrivalSocPercent: $targetArrivalSocPercent, chargerArrivalSocPercent: $chargerArrivalSocPercent, driveMode: $driveMode, networkPreferences: $networkPreferences, trailerProfile: $trailerProfile, hasAdapter: $hasAdapter, routePreferences: $routePreferences, departureTime: $departureTime) { plans { driveLegs { distanceMeters durationSeconds energyConsumptionKwh } waypoints { waypointType isSystemAdded requestWaypointsIndex latitude longitude charger { entityId name maxPowerKw chargeDurationSeconds adapterRequired } arrivalSOCPercent departureSOCPercent arrivalTimeUTC departureTimeUTC distanceFromOriginMeters } summary { destinationReachable socBelowLimitAtDestination totalChargeDurationSeconds totalDriveDurationSeconds totalDriveDistanceMeters totalTripDurationSeconds arrivalSOCPercent arrivalRangeMeters } } status } }",
             "variables": variables,
         }
 
