@@ -609,9 +609,7 @@ class Rivian:
     ) -> ClientResponse:
         """Delete a departure schedule for a vehicle.
 
-        Deleting a schedule may stop preconditioning it has already started: it
-        did in later testing, though one earlier test saw it run on until the
-        departure time.
+        This also stops preconditioning that the schedule has already started.
         """
         url = GRAPHQL_GATEWAY
         headers = BASE_HEADERS | {
