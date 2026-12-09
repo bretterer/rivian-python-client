@@ -316,6 +316,27 @@ async def test_resend_otp(aresponses: ResponsesMockServer) -> None:
     assert requests[2][1]["variables"] == {"otpToken": "new_otp_token", "mfaId": None}
 
 
+async def test_resend_otp_after_newer_login(aresponses: ResponsesMockServer) -> None:
+    """Test a resend that returns after a newer login leaves that login's code."""
+    rivian = Rivian()
+
+    async def handler(request: aiohttp.web.Request) -> aiohttp.web.Response:
+        # A new login replaces the code challenge while the resend is out
+        rivian._otp_token = "newer_otp_token"
+        rivian._otp_target_channel = None
+        return aresponses.Response(
+            text=json.dumps(RESEND_OTP_RESPONSE), content_type="application/json"
+        )
+
+    capture_auth_requests(aresponses, OTP_TOKEN_RESPONSE)
+    aresponses.add("rivian.com", "/api/gql/gateway/graphql", "POST", response=handler)
+    async with rivian:
+        await rivian.authenticate("username", "password")
+        await rivian.resend_otp("phone_id")
+        assert rivian._otp_token == "newer_otp_token"
+        assert rivian.otp_target_channel is None
+
+
 async def test_client_rejected(aresponses: ResponsesMockServer) -> None:
     """Test the error when Rivian refuses this client, as for a missing reCAPTCHA."""
     capture_auth_requests(aresponses, error_response("NOT_FOUND", "INVALID_CLIENT"))

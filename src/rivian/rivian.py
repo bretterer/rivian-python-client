@@ -418,13 +418,13 @@ class Rivian:
 
         `mfa_id` is from `otp_channels`; without one, Rivian picks the channel.
         """
-        if not self._otp_token:
+        if not (otp_token := self._otp_token):
             raise RivianBadRequestError("No login is waiting for a one-time code")
 
         graphql_json = {
             "operationName": "ResendOTPCode",
             "query": RESEND_OTP_MUTATION,
-            "variables": {"otpToken": self._otp_token, "mfaId": mfa_id},
+            "variables": {"otpToken": otp_token, "mfaId": mfa_id},
         }
 
         response = await self.__graphql_query(
@@ -433,11 +433,16 @@ class Rivian:
 
         response_json = await response.json()
 
+        if self._otp_token != otp_token:
+            # A newer login started meanwhile; its code challenge replaces this one
+            _LOGGER.debug("Ignoring a resent code for an older login")
+            return
+
         data = (response_json.get("data") or {}).get("resendOTPCode") or {}
         if not data.get("success"):
             raise RivianApiException("Rivian didn't send a new code", response_json)
-        if otp_token := data.get("otpToken"):
-            self._otp_token = otp_token
+        if new_token := data.get("otpToken"):
+            self._otp_token = new_token
         if mfa_id:
             self._otp_target_channel = next(
                 (c for c in self._otp_channels if c.mfa_id == mfa_id),
