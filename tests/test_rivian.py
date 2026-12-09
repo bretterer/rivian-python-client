@@ -625,6 +625,35 @@ async def test_suggest_places(aresponses: ResponsesMockServer) -> None:
         assert await rivian.suggest_places("RE", 40.175, -92.591) == []
 
 
+@pytest.mark.parametrize("method", ["search_places", "suggest_places"])
+async def test_places_http_error(aresponses: ResponsesMockServer, method: str) -> None:
+    """Test a failed places request raises instead of returning no results."""
+    aresponses.add(
+        "rivian.com",
+        "/api/gql/gateway/graphql",
+        "POST",
+        response=aresponses.Response(
+            status=503, text="{}", content_type="application/json"
+        ),
+    )
+    async with aiohttp.ClientSession():
+        rivian = Rivian(user_session_token="token")
+        with pytest.raises(RivianApiException) as exc_info:
+            await getattr(rivian, method)("REI", 40.175, -92.591)
+        await rivian.close()
+    assert exc_info.value.args[-2:] == (503, {})
+
+
+async def test_places_null_data(aresponses: ResponsesMockServer) -> None:
+    """Test a places response with null data has no results."""
+    capture_requests(aresponses, {"data": None}, {"data": None})
+    async with aiohttp.ClientSession():
+        rivian = Rivian(user_session_token="token")
+        assert await rivian.search_places("REI", 40.175, -92.591) == []
+        assert await rivian.suggest_places("RE", 40.175, -92.591) == []
+        await rivian.close()
+
+
 async def test_subscribe_for_departure_schedules() -> None:
     """Test subscribing to departure schedules."""
     rivian = Rivian(user_session_token="token")
@@ -1030,6 +1059,47 @@ async def test_graphql_errors(aresponses: ResponsesMockServer) -> None:
         with pytest.raises(RivianInvalidOTP):
             await rivian.authenticate("", "")
         await rivian.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "content_type"),
+    [
+        ("null", "application/json"),
+        ("[]", "application/json"),
+        ("<html>Bad gateway</html>", "text/html"),
+        ("{", "application/json"),
+    ],
+)
+async def test_graphql_unexpected_body(
+    aresponses: ResponsesMockServer, text: str, content_type: str
+) -> None:
+    """Test a body that isn't a JSON object raises RivianApiException."""
+    aresponses.add(
+        "rivian.com",
+        "/api/gql/gateway/graphql",
+        "POST",
+        response=aresponses.Response(status=502, text=text, content_type=content_type),
+    )
+    async with aiohttp.ClientSession():
+        rivian = Rivian()
+        with pytest.raises(RivianApiException) as exc_info:
+            await rivian.get_vehicle_state("vin", {})
+        await rivian.close()
+    assert type(exc_info.value) is RivianApiException
+    assert exc_info.value.args[1] == 502
+
+
+async def test_graphql_error_without_code(aresponses: ResponsesMockServer) -> None:
+    """Test an error whose extensions have no code raises RivianApiException."""
+    response = {"errors": [{"extensions": {"reason": "SOMETHING"}}]}
+    aresponses.add("rivian.com", "/api/gql/gateway/graphql", "POST", response=response)
+    async with aiohttp.ClientSession():
+        rivian = Rivian()
+        with pytest.raises(RivianApiException) as exc_info:
+            await rivian.get_vehicle_state("vin", {})
+        await rivian.close()
+    assert type(exc_info.value) is RivianApiException
+    assert exc_info.value.args[-1] == response
 
 
 @pytest.mark.parametrize(

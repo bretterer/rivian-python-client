@@ -683,6 +683,8 @@ class Rivian:
 
         Results come in the search's own order, each with a Google place `id`,
         `name`, `location` and the `driveDetails` from `latitude`, `longitude`.
+        Raises `RivianApiException` if the search fails, so an empty list means
+        nothing was found.
         """
         url = GRAPHQL_GATEWAY
         headers = BASE_HEADERS | {
@@ -703,15 +705,16 @@ class Rivian:
         }
 
         response = await self.__graphql_query(headers, url, graphql_json)
-        if response.status == 200:
-            data = await response.json()
-            return (data.get("data", {}).get("places") or {}).get("results") or []
-        return []
+        data = await self.__places_data(response)
+        return data.get("results") or []
 
     async def suggest_places(
         self, query: str, latitude: float, longitude: float
     ) -> list[str]:
-        """Suggest search texts for partial text, for type-ahead in a place search."""
+        """Suggest search texts for partial text, for type-ahead in a place search.
+
+        Raises `RivianApiException` if the request fails.
+        """
         url = GRAPHQL_GATEWAY
         headers = BASE_HEADERS | {
             "Csrf-Token": self._csrf_token,
@@ -731,11 +734,18 @@ class Rivian:
         }
 
         response = await self.__graphql_query(headers, url, graphql_json)
-        if response.status == 200:
-            data = await response.json()
-            places = data.get("data", {}).get("places") or {}
-            return [p["query"] for p in places.get("queryPredictions") or []]
-        return []
+        data = await self.__places_data(response)
+        return [p["query"] for p in data.get("queryPredictions") or []]
+
+    @staticmethod
+    async def __places_data(response: ClientResponse) -> dict[str, Any]:
+        """Return a places query's `places` data, raising if the request failed."""
+        data = await response.json()
+        if response.status != 200:
+            raise RivianApiException(
+                "Error occurred while searching for places.", response.status, data
+            )
+        return (data.get("data") or {}).get("places") or {}
 
     async def send_location_to_vehicle(
         self, vehicle_id: str, location: str
@@ -1418,11 +1428,22 @@ class Rivian:
                 "Error occurred while communicating with Rivian."
             ) from exception
 
-        response_json = await response.json()
+        try:
+            response_json = await response.json()
+        except (aiohttp.ContentTypeError, ValueError) as exception:
+            raise RivianApiException(
+                "Rivian sent a response that isn't JSON.", response.status
+            ) from exception
+        if not isinstance(response_json, dict):
+            raise RivianApiException(
+                "Rivian sent an unexpected graphql response.",
+                response.status,
+                response_json,
+            )
         if errors := response_json.get("errors"):
             for error in errors:
                 if extensions := error.get("extensions"):
-                    code = extensions["code"]
+                    code = extensions.get("code")
                     if (code, extensions.get("reason")) in (
                         ("BAD_USER_INPUT", "INVALID_OTP"),
                         ("UNAUTHENTICATED", "OTP_TOKEN_EXPIRED"),
