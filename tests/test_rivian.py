@@ -530,9 +530,11 @@ DEPARTURE_SCHEDULE = {
 
 
 def capture_requests(
-    aresponses: ResponsesMockServer, *responses: dict[str, Any]
+    aresponses: ResponsesMockServer,
+    *responses: dict[str, Any],
+    path: str = "/api/gql/gateway/graphql",
 ) -> list[dict[str, Any]]:
-    """Queue gateway responses and return a list that collects the request bodies."""
+    """Queue GraphQL responses and return a list that collects the request bodies."""
     requests: list[dict[str, Any]] = []
 
     def add(response: dict[str, Any]) -> None:
@@ -542,9 +544,7 @@ def capture_requests(
                 text=json.dumps(response), content_type="application/json"
             )
 
-        aresponses.add(
-            "rivian.com", "/api/gql/gateway/graphql", "POST", response=handler
-        )
+        aresponses.add("rivian.com", path, "POST", response=handler)
 
     for response in responses:
         add(response)
@@ -1492,3 +1492,81 @@ async def test_get_drivers_and_keys(aresponses: ResponsesMockServer) -> None:
         assert drivers_and_keys["id"] == "id"
         assert len(drivers_and_keys["invitedUsers"]) == 4
         await rivian.close()
+
+
+async def test_get_user_information_configuration(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Test vehicle configuration is only requested when asked for."""
+    requests = capture_requests(
+        aresponses, USER_INFORMATION_RESPONSE, USER_INFORMATION_RESPONSE
+    )
+    async with Rivian(user_session_token="token") as rivian:
+        await rivian.get_user_information()
+        await rivian.get_user_information(include_configuration=True)
+
+    assert "mobileConfiguration" not in requests[0]["query"]
+    assert (
+        "mobileConfiguration { trimOption { optionId optionName } "
+        "driveSystemOption { optionId optionName } "
+        "exteriorColorOption { optionId optionName } "
+        "interiorColorOption { optionId optionName } }"
+    ) in requests[1]["query"]
+
+
+async def test_get_vehicle_orders(aresponses: ResponsesMockServer) -> None:
+    """Test listing the account's vehicle orders."""
+    orders = {"data": {"orders": {"data": [{"id": "order-1"}]}}}
+    requests = capture_requests(aresponses, orders)
+    async with Rivian(user_session_token="token") as rivian:
+        response = await rivian.get_vehicle_orders()
+        assert await response.json() == orders
+
+    assert "orderTypes: [PRE_ORDER, VEHICLE]" in requests[0]["query"]
+    assert "data { id }" in requests[0]["query"]
+
+
+async def test_get_vehicle_order(aresponses: ResponsesMockServer) -> None:
+    """Test getting one order's configuration from the orders endpoint."""
+    order = {
+        "data": {
+            "order": {
+                "id": "order-1",
+                "vehicleId": "vehicle-1",
+                "vin": None,
+                "items": [
+                    {
+                        "configuration": {
+                            "ruleset": {
+                                "meta": {
+                                    "vehicle": "R1S",
+                                    "version": "2.2",
+                                    "country": "US",
+                                }
+                            },
+                            "options": [
+                                {
+                                    "optionId": "EXP-LGR",
+                                    "optionName": "Launch Green",
+                                    "optionDetails": {
+                                        "visualExterior": True,
+                                        "visualInterior": False,
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+            }
+        }
+    }
+    requests = capture_requests(aresponses, order, path="/api/gql/orders/graphql")
+    async with Rivian(user_session_token="token") as rivian:
+        response = await rivian.get_vehicle_order("order-1")
+        assert await response.json() == order
+
+    assert requests[0]["variables"] == {"id": "order-1"}
+    assert "{ id vehicleId vin items {" in requests[0]["query"]
+    assert "ruleset { meta { vehicle version country } }" in requests[0]["query"]
+    for private in ("Address", "payment", "email"):
+        assert private not in requests[0]["query"]
