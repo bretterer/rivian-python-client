@@ -1718,8 +1718,9 @@ class Rivian:
                         )
                     if err_cls := ERROR_CODE_CLASS_MAP.get(code):
                         if response_json.get("data") is not None:
+                            # The errors only: the data can hold account details
                             _LOGGER.warning(
-                                "(%s, %s): %s", response.status, code, response_json
+                                "(%s, %s): %s", response.status, code, errors
                             )
                             return response
                         raise err_cls(response.status, response_json)

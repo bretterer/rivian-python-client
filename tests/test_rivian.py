@@ -1570,3 +1570,21 @@ async def test_get_vehicle_order(aresponses: ResponsesMockServer) -> None:
     assert "ruleset { meta { vehicle version country } }" in requests[0]["query"]
     for private in ("Address", "payment", "email"):
         assert private not in requests[0]["query"]
+
+
+async def test_partial_response_logs_errors_only(
+    aresponses: ResponsesMockServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Test a partial response is returned and only its errors are logged."""
+    errors = [{"message": "Partial data", "extensions": {"code": "DATA_ERROR"}}]
+    partial = {
+        "data": {"orders": {"data": [{"id": "private-order"}]}},
+        "errors": errors,
+    }
+    capture_requests(aresponses, partial)
+    async with Rivian(user_session_token="token") as rivian:
+        response = await rivian.get_vehicle_orders()
+        assert (await response.json())["data"] == partial["data"]
+
+    assert "Partial data" in caplog.text
+    assert "private-order" not in caplog.text
