@@ -59,6 +59,7 @@ _LOGGER = logging.getLogger(__name__)
 
 GRAPHQL_BASEPATH = "https://rivian.com/api/gql"
 GRAPHQL_GATEWAY = GRAPHQL_BASEPATH + "/gateway/graphql"
+GRAPHQL_ORDERS = GRAPHQL_BASEPATH + "/orders/graphql"
 GRAPHQL_WEBSOCKET = "wss://api.rivian.com/gql-consumer-subscriptions/graphql"
 
 APOLLO_CLIENT_NAME = "com.rivian.ios.consumer-apollo-ios"
@@ -526,14 +527,26 @@ class Rivian:
         return await self.__graphql_query(headers, url, graphql_json)
 
     async def get_user_information(
-        self, include_phones: bool = False
+        self, include_phones: bool = False, include_configuration: bool = False
     ) -> ClientResponse:
-        """Get user information."""
+        """Get user information.
+
+        With `include_configuration`, each vehicle also has its
+        `mobileConfiguration`: the trim, drive system and exterior and interior
+        color options (`optionId`, `optionName`).
+        """
         url = GRAPHQL_GATEWAY
 
         headers = self._headers(csrf=False)
 
-        vehicles_fragment = "vehicles { id vin name vas { __typename vasVehicleId vehiclePublicKey } roles state createdAt updatedAt vehicle { __typename id vin modelYear make model expectedBuildDate plannedBuildDate expectedGeneralAssemblyStartDate actualGeneralAssemblyDate vehicleState { supportedFeatures { __typename name status } } } }"
+        option = "{ optionId optionName }"
+        configuration_fragment = (
+            f"mobileConfiguration {{ trimOption {option} driveSystemOption {option} "
+            f"exteriorColorOption {option} interiorColorOption {option} }}"
+            if include_configuration
+            else ""
+        )
+        vehicles_fragment = f"vehicles {{ id vin name vas {{ __typename vasVehicleId vehiclePublicKey }} roles state createdAt updatedAt vehicle {{ __typename id vin modelYear make model expectedBuildDate plannedBuildDate expectedGeneralAssemblyStartDate actualGeneralAssemblyDate {configuration_fragment} vehicleState {{ supportedFeatures {{ __typename name status }} }} }} }}"
         phones_fragment = "enrolledPhones { __typename vas { __typename vasPhoneId publicKey } enrolled { __typename deviceType deviceName vehicleId identityId shortName } }"
         _2fa_fragment = "registrationChannels { type }"
 
@@ -541,6 +554,45 @@ class Rivian:
             "operationName": "getUserInfo",
             "query": f"query getUserInfo {{ currentUser {{ __typename id {vehicles_fragment} {_2fa_fragment} {phones_fragment if include_phones else ''} }} }}",
             "variables": None,
+        }
+
+        return await self.__graphql_query(headers, url, graphql_json)
+
+    async def get_vehicle_orders(self) -> ClientResponse:
+        """Get the account's vehicle orders (pre-orders and vehicles).
+
+        Only each order's `id` is requested; pass it to `get_vehicle_order`.
+        """
+        url = GRAPHQL_GATEWAY
+
+        headers = self._headers()
+
+        graphql_json = {
+            "operationName": "vehicleOrders",
+            "query": "query vehicleOrders { orders(input: { orderTypes: [PRE_ORDER, VEHICLE] pageInfo: { from: 0 size: 100 } }) { data { id } } }",
+            "variables": None,
+        }
+
+        return await self.__graphql_query(headers, url, graphql_json)
+
+    async def get_vehicle_order(self, order_id: str) -> ClientResponse:
+        """Get a vehicle order's vehicle and configuration.
+
+        `vehicleId` (the account vehicle's `vehicle.id`) links an order to its
+        vehicle; `vin` can be null even for a delivered vehicle's order.
+
+        Only the configuration is requested (the ruleset's vehicle, version and
+        country, and each option's `optionId`, `optionName` and whether it shows
+        on the exterior or interior), not the order's addresses or payments.
+        """
+        url = GRAPHQL_ORDERS
+
+        headers = self._headers()
+
+        graphql_json = {
+            "operationName": "order",
+            "query": "query order($id: String!) { order(id: $id) { id vehicleId vin items { configuration { ruleset { meta { vehicle version country } } options { optionId optionName optionDetails { visualExterior visualInterior } } } } } }",
+            "variables": {"id": order_id},
         }
 
         return await self.__graphql_query(headers, url, graphql_json)
@@ -1666,8 +1718,9 @@ class Rivian:
                         )
                     if err_cls := ERROR_CODE_CLASS_MAP.get(code):
                         if response_json.get("data") is not None:
+                            # The errors only: the data can hold account details
                             _LOGGER.warning(
-                                "(%s, %s): %s", response.status, code, response_json
+                                "(%s, %s): %s", response.status, code, errors
                             )
                             return response
                         raise err_cls(response.status, response_json)
