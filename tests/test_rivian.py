@@ -1439,6 +1439,26 @@ async def test_graphql_error_without_code(aresponses: ResponsesMockServer) -> No
     assert exc_info.value.args[-1] == response
 
 
+async def test_graphql_unmapped_error_with_data_carries_only_errors(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Test an unmapped error raises with the errors, not the data beside them."""
+    errors = [
+        {"message": "Something failed", "extensions": {"code": "SOMETHING"}},
+        {"message": "Something else failed"},
+    ]
+    response = {"errors": errors, "data": {"vehicleState": {"latitude": 36.17}}}
+    aresponses.add("rivian.com", "/api/gql/gateway/graphql", "POST", response=response)
+    async with aiohttp.ClientSession():
+        rivian = Rivian()
+        with pytest.raises(RivianApiException) as exc_info:
+            await rivian.get_vehicle_state("vin", {})
+        await rivian.close()
+    assert type(exc_info.value) is RivianApiException
+    assert exc_info.value.args[-2:] == (200, {"errors": errors})
+    assert "36.17" not in repr(exc_info.value)
+
+
 @pytest.mark.parametrize(
     ("code", "reason", "exception"),
     [

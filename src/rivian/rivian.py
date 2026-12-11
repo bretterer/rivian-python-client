@@ -1727,7 +1727,8 @@ class Rivian:
             raise RivianApiException(
                 "Error occurred while reading the graphql response from Rivian.",
                 response.status,
-                response_json,
+                # The errors only: the data can hold locations
+                {"errors": errors},
             )
 
         return response
