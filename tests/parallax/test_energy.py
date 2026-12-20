@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from rivian.parallax.proto import energy_pb2 as energy
 
 from .helpers import decode
@@ -45,6 +47,37 @@ def test_battery_state_without_soc() -> None:
     )
     assert "batteryLevel" not in result
     assert result["batteryCapacity"] == 86.79
+
+
+def test_battery_state_without_temperatures() -> None:
+    """temperatures sent empty leave all three out, not 0 °C."""
+    state = energy.BatteryState
+    result = decode(
+        "energy.high_voltage.battery_state",
+        state(
+            charge_state=state.ChargeState(soc=79.1, pack_energy=111.52),
+            temperatures=state.Temperatures(),
+            power_output=energy.POWER_OUTPUT_STATUS_COLD,
+        ),
+    )
+    assert not {"batteryTempMin", "batteryTempMid", "batteryTempMax"} & result.keys()
+    assert result["batteryLevel"] == 79.1
+    assert result["batteryPowerOutputStatus"] == "cold"
+
+
+@pytest.mark.parametrize(
+    ("low", "mid", "high"), [(0, 0.4, 1.2), (-1, 0, 1), (-1.2, -0.4, 0), (0, 0, 0.6)]
+)
+def test_battery_state_at_0_degrees(low: float, mid: float, high: float) -> None:
+    """0 °C for one or two of the temperatures is a reading."""
+    state = energy.BatteryState
+    result = decode(
+        "energy.high_voltage.battery_state",
+        state(temperatures=state.Temperatures(mid=mid, max=high, min=low)),
+    )
+    assert result["batteryTempMin"] == low
+    assert result["batteryTempMid"] == mid
+    assert result["batteryTempMax"] == high
 
 
 def test_battery_characteristics() -> None:
