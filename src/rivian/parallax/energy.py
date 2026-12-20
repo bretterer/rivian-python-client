@@ -95,7 +95,7 @@ def decode_battery_state(m: energy_pb2.BatteryState) -> dict[str, Any]:
         batteryLevel: float (percent; left out when 0, i.e. not sent)
         batteryCapacity: float (kWh)
         batteryTempMin, batteryTempMid, batteryTempMax: float (°C; mid is
-            the cell average)
+            the cell average; left out when all three are 0, i.e. not sent)
         batteryHvThermalEvent, batteryHvThermalEventPropagation: str
             ("nominal" | "detected")
         batteryPowerOutputStatus: str | None ("nominal" | "cold")
@@ -111,9 +111,11 @@ def decode_battery_state(m: energy_pb2.BatteryState) -> dict[str, Any]:
         result["batteryCapacity"] = round(charge_state.pack_energy, 2)
     if m.HasField("temperatures"):
         temps = m.temperatures
-        result["batteryTempMin"] = round(temps.min, 1)
-        result["batteryTempMid"] = round(temps.mid, 1)
-        result["batteryTempMax"] = round(temps.max, 1)
+        # These have no presence either, but one or two can really be 0 °C.
+        if temps.min or temps.mid or temps.max:
+            result["batteryTempMin"] = round(temps.min, 1)
+            result["batteryTempMid"] = round(temps.mid, 1)
+            result["batteryTempMax"] = round(temps.max, 1)
     event = m.thermal_event
     result["batteryHvThermalEvent"] = (
         "detected" if event.high_voltage_battery_thermal_event else "nominal"
